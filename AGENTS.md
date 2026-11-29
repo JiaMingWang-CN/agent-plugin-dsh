@@ -25,19 +25,26 @@ agent-plugin-dsh/                       # Plugin root; do not add another wrappe
 ├── .claude-plugin/
 │   ├── marketplace.json               # Claude Code marketplace; source points to ./
 │   └── plugin.json                    # Claude Code plugin manifest
+├── .hermes-plugin/
+│   ├── __init__.py                    # Hermes plugin entry point
+│   ├── bridge.py                      # Hermes SSE event bridge and /dsh command handler
+│   └── plugin.yaml                    # Hermes plugin manifest
 ├── .pi/extensions/dsh.ts              # pi extension adapter (thin; logic lives in scripts/lib)
 ├── agents/                             # Thin Claude Code subagent definitions
 ├── commands/                           # Claude Code slash commands
+├── docs/                               # Design specs and implementation plans
 ├── hooks/hooks.json                    # Shared Stop review gate
 ├── preferences/                        # Checked-in default prompt preferences
 ├── probes/                             # Manual probes against a real DSH installation
 ├── prompts/                            # Shared task and review prompt templates
 ├── scripts/
 │   ├── dsh-companion.mjs               # User-facing CLI entry point
+│   ├── dsh-daemon.mjs                  # Resident local SDK control-plane daemon
+│   ├── dsh-mcp-server.mjs              # Zero-dependency stdio MCP control-plane server
 │   ├── stop-review-gate-hook.mjs       # Shared Stop hook entry point
-│   └── lib/                            # Runtime, git, state, process, and rendering helpers
-├── skills/                             # Skills used by all three hosts
-├── tests/                              # Node tests and fake ACP runtime
+│   └── lib/                            # SDK, daemon, governance, habits, git, state, and rendering helpers
+├── skills/                             # Skills used by all hosts
+├── tests/                              # Node tests and fake SDK/ACP runtimes
 ├── AGENTS.md                           # Authoritative repository instructions
 ├── CLAUDE.md                           # Claude Code pointer to AGENTS.md
 ├── README.md                           # Chinese user guide
@@ -134,12 +141,13 @@ tested integration.
 
 ## Version synchronization
 
-When changing the plugin version, update all four version-bearing locations together:
+When changing the plugin version, update all five version-bearing locations together:
 
 1. `package.json`
 2. `.codex-plugin/plugin.json`
 3. `.claude-plugin/plugin.json`
 4. The `dsh` entry in `.claude-plugin/marketplace.json`
+5. `.hermes-plugin/plugin.yaml`
 
 The Codex marketplace intentionally does not carry a duplicate version field.
 

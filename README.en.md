@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-A Codex, Claude Code, and pi plugin for handing complex work to **DeepSeek Harness (DSH)**. It lets your primary agent delegate implementation, resume DSH sessions, request independent code reviews, and manage background jobs.
+A Codex, Claude Code, pi, and Hermes plugin for handing complex work to **DeepSeek Harness (DSH)**. Backed by a resident local `dsh --profile sdk` control-plane daemon, it provides a zero-dependency stdio MCP server, two-tier autonomous governance, two-layer project habits, a shared cross-host job store, and independent code reviews.
 
 ## Table of Contents
 
@@ -18,12 +18,12 @@ A Codex, Claude Code, and pi plugin for handing complex work to **DeepSeek Harne
 
 ## How it works
 
-1. Ask for delegation or review in natural language in Codex or pi, or invoke a `/dsh:*` command in Claude Code.
-2. The plugin launches DSH's `acp` profile through the shared `scripts/dsh-companion.mjs` entry point.
-3. DSH works in the current workspace. The plugin either returns its final response verbatim or records a long-running task as a background job.
-4. Codex, Claude Code, and pi share the same workspace-scoped job store, so any host can inspect the same job.
+1. Ask for delegation or review in natural language in Codex or pi, invoke `/dsh:*` commands in Claude Code, or orchestrate through MCP tools and `/dsh` slash commands in Hermes.
+2. All hosts talk to an on-demand resident local daemon (`scripts/dsh-daemon.mjs`, bound to `127.0.0.1` with Bearer token auth) managing per-root-session isolated `dsh --profile sdk` workers with full support for `/plan`, `/goal`, `/compact`, `/permission`, multimodal images, and subagent lifecycle tracking.
+3. Approvals and questions pass through a read-only hard gate and risk classifier supporting `supervised` (default: low-risk auto-allowed, routine questions answered silently by Hermes using project habits, high-risk/critical decisions paused in `waiting_human` for human sign-off) and `delegated` (100% autonomous Hermes decisions guided by project habits).
+4. State persists under `~/.dsh-companion` by default (overridable via `DSH_COMPANION_DATA`), so Codex, Claude Code, pi, and Hermes share one job pool and two-layer project habits store.
 
-The plugin does not bind a provider or maintain its own model catalog. Models, reasoning effort, and the real sandbox policy all come from DSH.
+The plugin does not bind a provider or proxy models. Model routing, reasoning effort, and OS-level sandboxing still belong to DSH.
 
 ## Installation
 
@@ -61,6 +61,17 @@ pi install git:github.com/JiaMingWang-CN/codex-dsh   # or pi install <path/to/th
 ```
 
 For local development, `pi -e <path/to/the/repository>` loads it for the current run only, without writing to settings. Start a new pi session after installing: pi asks whether to trust the `.pi` directory on first use, because project-local extensions and skills load only for trusted projects. The plugin is not published to npm (`private: true`), so only a local path or a git source can be installed.
+
+### Hermes
+
+Mount this repository under `~/.hermes/plugins/agent-plugin-dsh` (Hermes discovers `.hermes-plugin/plugin.yaml` and `.hermes-plugin/__init__.py` natively), then register the stdio MCP server:
+
+```sh
+node scripts/dsh-companion.mjs setup --hermes
+node scripts/dsh-companion.mjs setup --hermes --apply   # runs hermes mcp add dsh automatically
+```
+
+To allow proactive chat wakeups on `waiting_human` approvals in `supervised` mode, enable `allow_gateway_injection: true` in `~/.hermes/config.yaml`. Other MCP clients can export a standard snippet via `node scripts/dsh-companion.mjs mcp config` (the repository root intentionally omits `.mcp.json` so Claude Code never auto-invokes DSH unless explicitly asked).
 
 ## The basic workflow
 
@@ -177,14 +188,28 @@ Claude Code also exposes these commands:
 | `/dsh:status` / `/dsh:result` / `/dsh:cancel` | Manage background jobs |
 | `/dsh:transfer` | Hand a Codex or Claude Code JSONL session to DSH |
 
-pi exposes these tools through its extension; the four skills above are shared by all three hosts and can also be invoked in pi as `/skill:dsh-*`:
+pi exposes these tools through its extension; the four skills above are shared across all hosts and can also be invoked in pi as `/skill:dsh-*`:
 
 | Tool | Purpose |
 |---|---|
-| `dsh_task` | Delegate tasks and resume sessions |
+| `dsh_task` | Delegate tasks and resume sessions (supports optional `write` flag) |
 | `dsh_review` | Standard and adversarial code review |
-| `dsh_jobs` | Inspect, retrieve, and cancel background jobs |
+| `dsh_jobs` | Inspect, retrieve, cancel jobs, and handle `pending`/`respond` interactions |
 | `dsh_setup` | Diagnostics, list models, toggle the review gate |
+
+Hermes (and any MCP client configured via `mcp config`) exposes 8 MCP tools plus `/dsh` slash commands:
+
+| MCP Tool | Purpose |
+|---|---|
+| `dsh_session_run` | Create/continue sessions (supports `/plan`, `/goal`, `/compact`, `/permission`, multimodal images) |
+| `dsh_session_manage` | List/inspect sessions, switch cwd, toggle `supervised`/`delegated`, cancel one isolated session |
+| `dsh_job_status` / `dsh_job_result` | Inspect the shared cross-host job pool and retrieve results |
+| `dsh_pending_respond` | List and resolve pending approvals or questions (records human rationale into habits) |
+| `dsh_plugin_manage` | Manage `dsh plugin --profile sdk` plugins |
+| `dsh_habits` | Read, refresh, upsert, or remove global and workspace habits |
+| `dsh_review` | Read-only standard or adversarial code review |
+
+In Hermes chat channels, reply naturally to pending cards or use `/dsh status`, `/dsh mode supervised|delegated`, `/dsh approve <id> [note]`, `/dsh reject <id> [note]`, `/dsh answer <id> <text>`, `/dsh habits`, and `/dsh cancel <job-id>`.
 
 The repository itself is the plugin root:
 
@@ -193,12 +218,13 @@ agent-plugin-dsh/
 ├── .agents/plugins/marketplace.json
 ├── .claude-plugin/{marketplace.json,plugin.json}
 ├── .codex-plugin/plugin.json
+├── .hermes-plugin/{plugin.yaml,__init__.py,bridge.py}
 ├── .pi/extensions/dsh.ts
 ├── agents/
 ├── commands/
 ├── hooks/
 ├── prompts/
-├── scripts/
+├── scripts/{dsh-companion.mjs,dsh-daemon.mjs,dsh-mcp-server.mjs,stop-review-gate-hook.mjs,lib/}
 ├── skills/
 └── tests/
 ```
@@ -207,14 +233,14 @@ agent-plugin-dsh/
 
 ```sh
 node scripts/dsh-companion.mjs models
-node scripts/dsh-companion.mjs task --wait --model glm-5.3 "..."
-node scripts/dsh-companion.mjs task --wait --model deepseek-v4-pro --provider volcengine "..."
+node scripts/dsh-companion.mjs task --wait --model deepseek-v4-pro "..."
+node scripts/dsh-companion.mjs mode delegated
+node scripts/dsh-companion.mjs --help
 ```
 
-- `flash` and `pro` are aliases for `deepseek-v4-flash` and `deepseek-v4-pro`.
-- Without `--model`, the plugin preserves DSH's current selection.
-- `--effort` must use a value advertised by the selected route.
-- `--write` expresses write intent; it is not a sandbox. Set `DSH_PERMISSION_MODE=read-only` or `workspace-write` for real isolation.
+- `flash` and `pro` are aliases for `deepseek-v4-flash` and `deepseek-v4-pro`; omitting `--model` preserves DSH's default route.
+- **Read-only hard gate**: `review`, `stop-review-gate`, `--analyze` research passes, and CLI/pi tasks without `--write` enforce `readOnly: true` at the daemon protocol layer, rejecting mutating approval requests. Note that this is protocol-level approval enforcement rather than an OS filesystem sandbox; use `DSH_PERMISSION_MODE=read-only` or `workspace-write` for OS-level isolation.
+- **Governance boundaries**: In default `supervised` mode, high-risk approvals (outside-workspace paths, symlink escapes, sensitive files like `.env`/keys, compound shell operators, `git push`, plugin mutations) and critical decisions (such as `/plan` sign-off) pause in `waiting_human` (foreground CLI exits with code `2`; resume via `respond --wait`). In `delegated` mode, Hermes exercises 100% autonomous decision authority guided by two-layer project habits; enable it only when you trust the workspace habits and model setup.
 
 Common environment variables:
 
@@ -223,7 +249,7 @@ Common environment variables:
 | `DSH_CODEX_DSH_BIN` | Select the `dsh` executable |
 | `DSH_CODEX_MODEL` / `DSH_CODEX_PROVIDER` / `DSH_CODEX_EFFORT` | Default execution model |
 | `DSH_CODEX_ANALYZE_MODEL` / `DSH_CODEX_ANALYZE_PROVIDER` / `DSH_CODEX_ANALYZE_EFFORT` | Default analysis model |
-| `DSH_COMPANION_DATA` | Job state root |
+| `DSH_COMPANION_DATA` | Control-plane and state root (default `~/.dsh-companion`) |
 | `DSH_HOME` | DSH home directory |
 | `DSH_PERMISSION_MODE` | DSH sandbox policy |
 

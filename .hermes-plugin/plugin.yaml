@@ -1,0 +1,18 @@
+name: dsh
+version: "0.4.0"
+description: DeepSeek Harness (DSH) resident SDK control plane, MCP tools, two-tier autonomous governance, and two-layer project habits bridge for Hermes.
+author: wjm
+license: MIT
+commands:
+  - name: dsh
+    description: Manage DSH SDK sessions, governance mode (supervised|delegated), pending approvals/questions, and project habits.
+cli_commands:
+  - name: dsh
+    description: Configure and inspect DSH MCP & daemon integration (`hermes dsh setup`).
+skills:
+  - ../skills/dsh-delegate
+  - ../skills/dsh-jobs
+  - ../skills/dsh-review
+  - ../skills/dsh-setup
+notes:
+  gateway_injection: "Set allow_gateway_injection: true in ~/.hermes/config.yaml to allow proactive chat wakeups on waiting_human approvals."

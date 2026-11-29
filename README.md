@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-把复杂任务交给 **DeepSeek Harness（DSH）** 的 Codex、Claude Code 与 pi 插件。它让你的主代理可以委派实现、续接 DSH 会话、请求独立代码评审，以及管理后台作业。
+把复杂任务交给 **DeepSeek Harness（DSH）** 的 Codex、Claude Code、pi 与 Hermes 插件。底层通过本机常驻 `dsh --profile sdk` 控制面守护进程，提供标准 stdio MCP 服务、两档自治治理、双层项目习惯画像、跨宿主共享作业池与独立代码评审。
 
 ## 目录
 
@@ -18,12 +18,12 @@
 
 ## 工作原理
 
-1. 你在 Codex 或 pi 中用自然语言提出委派或评审请求，或在 Claude Code 中调用 `/dsh:*` 命令。
-2. 插件通过共享入口 `scripts/dsh-companion.mjs` 启动 DSH 的 `acp` profile。
-3. DSH 在当前工作区中执行任务，插件原样返回最终答复，或把长任务记录为后台作业。
-4. Codex、Claude Code 与 pi 共用按工作区隔离的作业记录，因此可以跨宿主查询同一个任务。
+1. 你在 Codex 或 pi 中用自然语言提出委派或评审请求，在 Claude Code 中调用 `/dsh:*` 命令，或在 Hermes 中通过 MCP 工具与 `/dsh` 斜杠命令调度。
+2. 所有宿主通过按需自拉起的本机常驻守护进程 `scripts/dsh-daemon.mjs`（绑定 `127.0.0.1` + Bearer 鉴权）驱动按根会话隔离的 `dsh --profile sdk` 子进程池，完整支持 `/plan`、`/goal`、`/compact`、`/permission`、多模态图片输入与子代理生命周期追踪。
+3. 审批与提问经由前置只读硬门禁与风险分级器路由：支持 `supervised`（默认半托管：低危本地秒放、常规提问交由 Hermes 结合项目习惯静默代答、高危与关键决策挂起 `waiting_human` 等人类拍板）与 `delegated`（100% 全权委托 Hermes 基于项目习惯自主裁决）。
+4. 状态默认持久化在 `~/.dsh-companion`（可通过 `DSH_COMPANION_DATA` 覆盖），Codex、Claude Code、pi 与 Hermes 共享同一份作业池与双层项目习惯画像。
 
-插件不绑定 provider，也不维护自己的模型列表。模型、reasoning effort 和真正的沙箱策略都由 DSH 决定。
+插件不绑定 provider，也不维护私有模型代理。模型路由、reasoning effort 与操作系统级沙箱策略仍由 DSH 决定。
 
 ## 安装
 
@@ -61,6 +61,17 @@ pi install git:github.com/JiaMingWang-CN/codex-dsh   # 或 pi install <本地仓
 ```
 
 本地开发时也可以用 `pi -e <仓库路径>` 临时加载，不写入设置。安装后新开一个 pi 会话即可；项目首次使用时 pi 会询问是否信任 `.pi` 目录，项目级扩展与技能只在信任后加载。本插件不发布到 npm（`private: true`），只支持本地路径与 git 源两种安装方式。
+
+### Hermes
+
+将本仓库挂载至 `~/.hermes/plugins/agent-plugin-dsh`（Hermes 原生识别 `.hermes-plugin/plugin.yaml` 与 `.hermes-plugin/__init__.py`），再注册 stdio MCP 服务：
+
+```sh
+node scripts/dsh-companion.mjs setup --hermes
+node scripts/dsh-companion.mjs setup --hermes --apply   # 自动执行 hermes mcp add dsh
+```
+
+若希望 `supervised` 模式下的高危待批通知主动唤醒当前聊天会话，请在 `~/.hermes/config.yaml` 中启用 `allow_gateway_injection: true`。其他支持 MCP 的客户端可通过 `node scripts/dsh-companion.mjs mcp config` 导出标准配置片段（仓库根目录刻意不放 `.mcp.json`，以保护 Claude Code 未显式点名 DSH 不主动介入的契约）。
 
 ## 基本工作流
 
@@ -177,14 +188,28 @@ Claude Code 额外提供以下命令：
 | `/dsh:status` / `/dsh:result` / `/dsh:cancel` | 管理后台作业 |
 | `/dsh:transfer` | 把 Codex 或 Claude Code JSONL 会话交给 DSH |
 
-pi 通过扩展提供以下工具；上表的四个技能由三个宿主共用，在 pi 中也可以用 `/skill:dsh-*` 调用：
+pi 通过扩展提供以下工具；四个技能由所有宿主共用，在 pi 中也可以用 `/skill:dsh-*` 调用：
 
 | 工具 | 用途 |
 |---|---|
-| `dsh_task` | 委派任务和续接会话 |
+| `dsh_task` | 委派任务和续接会话（支持可选 `write` 开关） |
 | `dsh_review` | 标准或挑战式代码评审 |
-| `dsh_jobs` | 查询、取回和取消后台作业 |
+| `dsh_jobs` | 查询、取回、取消作业及处理 `pending`/`respond` 挂起单据 |
 | `dsh_setup` | 自检、列出模型、开关复审门 |
+
+Hermes（及通过 `mcp config` 接入的 MCP 客户端）提供以下 8 个标准 MCP 工具与 `/dsh` 斜杠命令：
+
+| MCP 工具 | 用途 |
+|---|---|
+| `dsh_session_run` | 创建/续接会话（支持 `/plan`、`/goal`、`/compact`、`/permission` 与多模态图片） |
+| `dsh_session_manage` | 列出会话、查询/切目录、切换 `supervised`/`delegated` 模式、精准取消单会话 |
+| `dsh_job_status` / `dsh_job_result` | 查询跨宿主作业池与获取结果 |
+| `dsh_pending_respond` | 查看并拍板挂起的审批或提问（自动沉淀人类理由至习惯库） |
+| `dsh_plugin_manage` | 管理 `dsh plugin --profile sdk` 插件 |
+| `dsh_habits` | 查看、刷新、新增或移除全局与项目习惯 |
+| `dsh_review` | 只读标准/对抗式代码评审 |
+
+在 Hermes 聊天通道中可直接自然语言回复待批卡片，或使用 `/dsh status`、`/dsh mode supervised|delegated`、`/dsh approve <id> [理由]`、`/dsh reject <id> [理由]`、`/dsh answer <id> <回答>`、`/dsh habits`、`/dsh cancel <job-id>`。
 
 仓库本身就是插件根目录：
 
@@ -193,12 +218,13 @@ agent-plugin-dsh/
 ├── .agents/plugins/marketplace.json
 ├── .claude-plugin/{marketplace.json,plugin.json}
 ├── .codex-plugin/plugin.json
+├── .hermes-plugin/{plugin.yaml,__init__.py,bridge.py}
 ├── .pi/extensions/dsh.ts
 ├── agents/
 ├── commands/
 ├── hooks/
 ├── prompts/
-├── scripts/
+├── scripts/{dsh-companion.mjs,dsh-daemon.mjs,dsh-mcp-server.mjs,stop-review-gate-hook.mjs,lib/}
 ├── skills/
 └── tests/
 ```
@@ -207,14 +233,14 @@ agent-plugin-dsh/
 
 ```sh
 node scripts/dsh-companion.mjs models
-node scripts/dsh-companion.mjs task --wait --model glm-5.3 "..."
-node scripts/dsh-companion.mjs task --wait --model deepseek-v4-pro --provider volcengine "..."
+node scripts/dsh-companion.mjs task --wait --model deepseek-v4-pro "..."
+node scripts/dsh-companion.mjs mode delegated
+node scripts/dsh-companion.mjs --help
 ```
 
-- `flash` 和 `pro` 是 `deepseek-v4-flash` 与 `deepseek-v4-pro` 的别名。
-- 不传 `--model` 时，插件保留 DSH 当前选择。
-- `--effort` 必须使用所选路由实际公布的值。
-- `--write` 只表达写入意图，不构成沙箱。需要真实隔离时设置 `DSH_PERMISSION_MODE=read-only` 或 `workspace-write`。
+- `flash` 和 `pro` 是 `deepseek-v4-flash` 与 `deepseek-v4-pro` 的别名；不传 `--model` 时保留 DSH 默认路由。
+- **只读硬门禁**：`review`、`stop-review-gate`、`--analyze` 调研轮及未传 `--write` 的 CLI/pi 任务在守护进程协议层强制拒绝一切写/变更工具审批（`readOnly: true`）。注意这属于协议审批拦截，仍不等价于操作系统级文件系统沙箱；需要真实隔离时请配合 `DSH_PERMISSION_MODE=read-only` 或 `workspace-write`。
+- **治理边界**：默认 `supervised` 模式会将高危审批（越界路径、符号链接逃逸、`.env`/密钥等敏感文件、复合 Shell 注入、`git push`、插件增删）与关键决策（如 `/plan` 方案签字）挂起为 `waiting_human`（前景 CLI 返回退出码 `2`，需通过 `respond --wait` 续跑）。切换到 `delegated` 后，Hermes 将基于双层项目习惯画像拥有 100% 自主裁决权，请仅在你信任当前项目习惯与模型配置时启用。
 
 常用环境变量：
 
@@ -223,7 +249,7 @@ node scripts/dsh-companion.mjs task --wait --model deepseek-v4-pro --provider vo
 | `DSH_CODEX_DSH_BIN` | 指定 `dsh` 可执行文件 |
 | `DSH_CODEX_MODEL` / `DSH_CODEX_PROVIDER` / `DSH_CODEX_EFFORT` | 默认执行模型 |
 | `DSH_CODEX_ANALYZE_MODEL` / `DSH_CODEX_ANALYZE_PROVIDER` / `DSH_CODEX_ANALYZE_EFFORT` | 默认分析模型 |
-| `DSH_COMPANION_DATA` | 作业状态根目录 |
+| `DSH_COMPANION_DATA` | 控制面与状态根目录（默认 `~/.dsh-companion`） |
 | `DSH_HOME` | DSH 主目录 |
 | `DSH_PERMISSION_MODE` | DSH 沙箱策略 |
 

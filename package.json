@@ -1,9 +1,9 @@
 {
   "name": "agent-plugin-dsh",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "Plugin for Codex, Claude Code, and pi that delegates tasks and code review to DeepSeek Harness (DSH).",
+  "description": "Plugin for Codex, Claude Code, pi, and Hermes with a resident DSH SDK control plane, MCP server, two-tier governance, and two-layer project habits.",
   "license": "MIT",
   "keywords": [
     "pi-package"

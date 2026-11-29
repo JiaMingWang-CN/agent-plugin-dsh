@@ -42,12 +42,17 @@ test("both marketplaces and both plugin manifests carry one version", () => {
   const codexMarketplace = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".agents", "plugins", "marketplace.json"), "utf8"));
   const claudeMarketplace = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".claude-plugin", "marketplace.json"), "utf8"));
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+  const hermesYaml = read(".hermes-plugin/plugin.yaml");
+  const hermesVersionMatch = /^version:\s*["']?([^"'\r\n]+)["']?/m.exec(hermesYaml);
+  assert.ok(hermesVersionMatch, ".hermes-plugin/plugin.yaml must declare a version");
   const versions = [
     pkg.version,
     readJson(".codex-plugin/plugin.json").version,
     readJson(".claude-plugin/plugin.json").version,
-    claudeMarketplace.plugins[0].version
+    claudeMarketplace.plugins[0].version,
+    hermesVersionMatch[1].trim()
   ];
+  assert.equal(pkg.version, "0.4.0", "release version must be 0.4.0");
   assert.deepEqual([...new Set(versions)], [pkg.version], "every manifest must carry the same version");
   assert.equal(claudeMarketplace.name, codexMarketplace.name);
   assert.equal(claudeMarketplace.plugins[0].name, "dsh");

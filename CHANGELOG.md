@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0
+
+- Upgraded underlying execution transport from `dsh --profile acp` to a resident local control-plane
+  daemon (`scripts/dsh-daemon.mjs`) managing per-root-session isolated `dsh --profile sdk` workers,
+  preserving shared cross-host job state across Codex, Claude Code, pi, and Hermes.
+- Default persistent state root moved to `~/.dsh-companion` (still overridden by
+  `DSH_COMPANION_DATA`), with lossless State Schema v2 migration and a two-layer project habits
+  engine (cold-start repo scan + incremental human decision learning).
+- Added read-only hard gate (`readOnly: true` rejects mutating approvals at the protocol layer),
+  risk/criticality classification (symlink & sensitive-file protection, compound shell rejection),
+  two-tier governance (`supervised` and `delegated`), and foreground `waiting_human` unblocking
+  (CLI exit code `2` + `respond --wait`).
+- Added a zero-dependency stdio MCP control-plane server (`scripts/dsh-mcp-server.mjs`) exposing 8
+  tools (`dsh_session_run`, `dsh_session_manage`, `dsh_job_status`, `dsh_job_result`,
+  `dsh_pending_respond`, `dsh_plugin_manage`, `dsh_habits`, `dsh_review`), plus CLI subcommands
+  `daemon`, `mcp`, `pending`, `respond`, `mode`, `habits`, and `setup --hermes`.
+- Added `.hermes-plugin/` gateway bridge (`plugin.yaml`, `__init__.py`, `bridge.py`) with SSE
+  subscription, habit-injected `ctx.llm.complete_structured` autonomous handling, `post_card` +
+  `inject_message` human notifications, and `/dsh` slash commands.
+- Extended the pi adapter (`dsh_task` optional `write`, `dsh_jobs` `pending` and `respond` actions).
+
 ## Unreleased
 
 - DSH invocation is now explicit and cheaper by default. The Stop review gate locally skips final
