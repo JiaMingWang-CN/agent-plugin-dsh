@@ -349,6 +349,11 @@ async function handleRequest(frame) {
   const reply = (result) => writeFrame({ jsonrpc: "2.0", id, result });
   const fail = (code, message) => writeFrame({ jsonrpc: "2.0", id, error: { code, message } });
 
+  if (process.env.FAKE_SDK_FAIL === "1" && method !== "shutdown") {
+    fail(-32001, "fake sdk forced failure");
+    return;
+  }
+
   if (method === "initialize") {
     if (initialized) {
       fail(-32600, "initialize already called on this SDK process");

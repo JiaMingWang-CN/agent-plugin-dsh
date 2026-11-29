@@ -215,9 +215,15 @@ export async function ensureDaemon(options = {}) {
           };
         }
 
+        const daemonEnv = { ...process.env, ...env };
+        for (const key of Object.keys(daemonEnv)) {
+          if (key.startsWith("FAKE_SDK_") && key !== "FAKE_SDK_SESSION_STORE") {
+            delete daemonEnv[key];
+          }
+        }
         const child = spawn(process.execPath, [DAEMON_ENTRY], {
           cwd: os.tmpdir(),
-          env: { ...process.env, ...env },
+          env: daemonEnv,
           detached: true,
           stdio: "ignore",
           windowsHide: true

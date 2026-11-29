@@ -45,6 +45,7 @@ export function taskArgs(params = {}, cwd) {
   const args = ["task"];
   const session = params.session === "continue" ? "continue" : "new";
   args.push(session === "continue" ? "--resume" : "--fresh");
+  appendFlag(args, "--write", params.write);
   appendFlag(args, "--analyze", params.analyze);
   appendValue(args, "--model", params.model);
   appendValue(args, "--provider", params.provider);
@@ -76,7 +77,7 @@ export function reviewArgs(params = {}, cwd) {
 /** argv for the job commands. Every variant carries --cwd. */
 export function jobsArgs(params = {}, cwd) {
   const action = params.action ?? "list";
-  if (!["list", "status", "result", "cancel"].includes(action)) {
+  if (!["list", "status", "result", "cancel", "pending", "respond"].includes(action)) {
     throw new Error("Unsupported dsh_jobs action: " + action);
   }
   if ((action === "result" || action === "cancel") && !String(params.jobId || "").trim()) {
@@ -85,8 +86,25 @@ export function jobsArgs(params = {}, cwd) {
   if (action === "status" && params.wait && !String(params.jobId || "").trim()) {
     throw new Error("dsh_jobs status with wait requires jobId.");
   }
+  if (action === "respond" && !String(params.interactionId || "").trim()) {
+    throw new Error("dsh_jobs respond requires interactionId.");
+  }
   if (action === "list") {
     return ["status", "--all", "--cwd", String(cwd ?? "")];
+  }
+  if (action === "pending") {
+    return ["pending", "--cwd", String(cwd ?? "")];
+  }
+  if (action === "respond") {
+    const args = ["respond", String(params.interactionId)];
+    appendFlag(args, "--approve", params.approve);
+    appendFlag(args, "--reject", params.reject);
+    appendValue(args, "--select", params.select);
+    appendValue(args, "--custom", params.answer ?? params.custom);
+    appendValue(args, "--note", params.note);
+    appendFlag(args, "--wait", params.wait);
+    args.push("--cwd", String(cwd ?? ""));
+    return args;
   }
   if (action === "status") {
     const args = ["status"];

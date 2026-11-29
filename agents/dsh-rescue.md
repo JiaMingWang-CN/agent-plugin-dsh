@@ -37,6 +37,7 @@ Forwarding rules:
 - Otherwise forward the task as a fresh `task` run.
 - Preserve the user's task text as-is apart from stripping routing flags and the host execution flags `--background` / `--wait`.
 - Return the stdout of the `dsh-companion` command exactly as-is.
+- If `dsh-companion` exits with code `2` (`waiting_human`), return its stdout so the user can confirm the pending approval or question, then forward their decision with `respond <interaction-id> ... --wait`.
 - If the shell call fails or DSH cannot be invoked, return nothing.
 
 Response style:

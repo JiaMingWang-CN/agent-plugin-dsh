@@ -70,6 +70,11 @@ const TASK_PARAMS: JsonSchema = {
     model: { type: "string", description: "Model id or the aliases flash / pro. Omit to keep the DSH default." },
     provider: { type: "string", description: "Provider id for the model, when the model id is ambiguous." },
     effort: { type: "string", description: "Reasoning effort; must be a value the selected route advertises." },
+    write: {
+      type: "boolean",
+      description:
+        "Allow DSH to modify files and run workspace build/test commands. Default false enforces read-only approval rejection."
+    },
     background: {
       type: "boolean",
       description:
@@ -110,11 +115,17 @@ const JOBS_PARAMS: JsonSchema = {
   properties: {
     action: {
       type: "string",
-      enum: ["list", "status", "result", "cancel"],
-      description: "list every recorded job; status (with a job id) polls one job; result fetches the stored output; cancel terminates the job."
+      enum: ["list", "status", "result", "cancel", "pending", "respond"],
+      description: "list every recorded job; status (with a job id) polls one job; result fetches the stored output; cancel terminates the job; pending lists waiting_human requests; respond answers one pending interaction."
     },
     jobId: { type: "string", description: "The job id. Required for result and cancel, optional for status." },
-    wait: { type: "boolean", description: "For status: block until the job finishes." },
+    interactionId: { type: "string", description: "The pending interaction id. Required for respond." },
+    approve: { type: "boolean", description: "For respond: approve a pending high-risk approval request." },
+    reject: { type: "boolean", description: "For respond: reject a pending approval request." },
+    select: { type: "string", description: "For respond: selected option label for a question." },
+    answer: { type: "string", description: "For respond: custom answer text for a question." },
+    note: { type: "string", description: "For respond: rationale to record into workspace habits." },
+    wait: { type: "boolean", description: "For status or respond: block until the job finishes or pauses again." },
     timeoutMs: { type: "number", description: "For status --wait: how long to wait in milliseconds." }
   },
   required: ["action"],

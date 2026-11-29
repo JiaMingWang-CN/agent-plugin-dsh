@@ -14,14 +14,24 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 
+import { stopDaemonIfRunning } from "../scripts/lib/daemon/client.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
 const COMPANION = path.join(REPO_ROOT, "scripts", "dsh-companion.mjs");
 const HOOK = path.join(REPO_ROOT, "scripts", "stop-review-gate-hook.mjs");
-const FAKE_RUNTIME = path.join(HERE, "fake-acp-runtime.mjs");
+const FAKE_RUNTIME = path.join(HERE, "fake-sdk-runtime.mjs");
 
 const tempDirs = [];
-after(() => {
+const activeStateRoots = [];
+after(async () => {
+  for (const stateRoot of activeStateRoots) {
+    try {
+      await stopDaemonIfRunning({ env: { ...process.env, DSH_COMPANION_DATA: stateRoot } });
+    } catch {
+      // ignore
+    }
+  }
   for (const dir of tempDirs) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -40,12 +50,13 @@ function makeTempDir(prefix) {
 function makeSandbox(prefix) {
   const workspace = makeTempDir(prefix + "-ws-");
   const stateRoot = makeTempDir(prefix + "-state-");
+  activeStateRoots.push(stateRoot);
   const sessionStore = path.join(makeTempDir(prefix + "-store-"), "sessions.json");
   const baseEnv = {
     ...process.env,
     DSH_CODEX_DSH_BIN: FAKE_RUNTIME,
     DSH_COMPANION_DATA: stateRoot,
-    FAKE_ACP_SESSION_STORE: sessionStore
+    FAKE_SDK_SESSION_STORE: sessionStore
   };
 
   const run = (args, options = {}) => {
@@ -133,7 +144,7 @@ test("a BLOCK verdict blocks the stop with the review's reason", () => {
   const sandbox = makeSandbox("gate-block");
   enableGate(sandbox);
   const result = sandbox.gate(stopInput(sandbox), {
-    env: { FAKE_ACP_REPLY: "BLOCK: the new branch is unreachable when the cache is cold" }
+    env: { FAKE_SDK_REPLY: "BLOCK: the new branch is unreachable when the cache is cold" }
   });
   assert.equal(result.status, 0, result.stderr);
   const decision = JSON.parse(result.stdout);
@@ -148,7 +159,7 @@ test("a BLOCK verdict blocks the stop with the review's reason", () => {
 test("an ALLOW verdict keeps stdout empty", () => {
   const sandbox = makeSandbox("gate-allow");
   enableGate(sandbox);
-  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_ACP_REPLY: "ALLOW: the turn only ran the test suite" } });
+  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_SDK_REPLY: "ALLOW: the turn only ran the test suite" } });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "");
   const status = JSON.parse(sandbox.run(["status", "--all", "--json"]).stdout);
@@ -162,7 +173,7 @@ test("a gate review cannot replace the user's resumable task", () => {
   const taskId = JSON.parse(task.stdout).jobId;
 
   enableGate(sandbox);
-  const gate = sandbox.gate(stopInput(sandbox), { env: { FAKE_ACP_REPLY: "ALLOW: checked" } });
+  const gate = sandbox.gate(stopInput(sandbox), { env: { FAKE_SDK_REPLY: "ALLOW: checked" } });
   assert.equal(gate.status, 0, gate.stderr);
 
   const candidate = JSON.parse(sandbox.run(["task-resume-candidate", "--json"]).stdout);
@@ -174,7 +185,7 @@ test("the gate never runs twice for one turn", () => {
   const sandbox = makeSandbox("gate-active");
   enableGate(sandbox);
   const result = sandbox.gate(stopInput(sandbox, { stop_hook_active: true }), {
-    env: { FAKE_ACP_REPLY: "BLOCK: this must not be reached" }
+    env: { FAKE_SDK_REPLY: "BLOCK: this must not be reached" }
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "", "a second pass must allow, or a block would loop forever");
@@ -187,7 +198,7 @@ test("the gate never runs twice for one turn", () => {
 test("a review that cannot run reports the problem and allows", () => {
   const sandbox = makeSandbox("gate-fail");
   enableGate(sandbox);
-  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_ACP_FAIL: "1" } });
+  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_SDK_FAIL: "1" } });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "", "an unrunnable gate must not trap the session");
   assert.match(result.stderr, /dsh review gate:/);
@@ -196,7 +207,7 @@ test("a review that cannot run reports the problem and allows", () => {
 test("an unparseable review answer is reported and allowed", () => {
   const sandbox = makeSandbox("gate-garbage");
   enableGate(sandbox);
-  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_ACP_REPLY: "I think the code is fine, honestly." } });
+  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_SDK_REPLY: "I think the code is fine, honestly." } });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "");
   assert.match(result.stderr, /neither ALLOW: nor BLOCK:/);
@@ -227,12 +238,12 @@ test("a blocking verdict also surfaces a still-running DSH job", async () => {
   enableGate(sandbox);
 
   const started = sandbox.run(["task", "--background", "--json", "long work"], {
-    env: { FAKE_ACP_DELAY_MS: "120000" }
+    env: { FAKE_SDK_DELAY_MS: "120000" }
   });
   assert.equal(started.status, 0, started.stderr);
   const jobId = JSON.parse(started.stdout).jobId;
 
-  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_ACP_REPLY: "BLOCK: leftovers" } });
+  const result = sandbox.gate(stopInput(sandbox), { env: { FAKE_SDK_REPLY: "BLOCK: leftovers" } });
   assert.equal(result.status, 0, result.stderr);
   const decision = JSON.parse(result.stdout);
   assert.equal(decision.decision, "block");

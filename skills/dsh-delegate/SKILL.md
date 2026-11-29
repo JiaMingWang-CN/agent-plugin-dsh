@@ -115,8 +115,11 @@ explain a failure.
 | `--cwd <dir>` | Run against another workspace. |
 | `--json` | Emit the structured payload instead of text. |
 
-The exit code is 0 only when DSH ended the turn normally; anything else is a failure, and the reason
-is on stderr.
+The exit code is `0` when DSH completes normally, `2` when DSH pauses in `waiting_human` for a high-risk approval or critical question, and `1` on failure (reason on stderr). When exit code `2` occurs, present the pending interaction(s) to the user, collect their decision, and resume with:
+
+```sh
+node "$DSH_COMPANION" respond <interaction-id> --approve|--reject|--select "<label>"|--custom "<text>" --note "<rationale>" --wait
+```
 
 ## Reporting
 

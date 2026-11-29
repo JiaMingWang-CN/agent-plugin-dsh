@@ -670,41 +670,44 @@ export class SessionWorkerPool {
       throw makeError("A non-empty prompt or at least one image is required.", 400);
     }
 
-    const jobId = generateJobId(params.kind || "task");
-    const logFile = createJobLogFile(workspaceRoot, jobId, params.title || "DSH Task");
+    const ephemeral = Boolean(params.ephemeral);
+    const jobId = ephemeral ? null : generateJobId(params.kind || "task");
+    const logFile = ephemeral ? null : createJobLogFile(workspaceRoot, jobId, params.title || "DSH Task");
     const readOnly = Boolean(params.readOnly);
     const governanceMode = this.#resolveGovernanceMode(workspaceRoot, sessionId, params.governanceMode);
     const nonInteractive = Boolean(params.nonInteractive);
 
-    const jobRecord = {
-      id: jobId,
-      kind: params.kind || "task",
-      title: params.title || "DSH Task",
-      status: "running",
-      phase: "running",
-      workspaceRoot,
-      cwd: worker.cwd,
-      sessionId,
-      provider: worker.provider,
-      model: worker.model,
-      reasoningEffort: worker.reasoningEffort,
-      write: !readOnly,
-      readOnly,
-      governanceMode,
-      resumable: params.resumable !== false,
-      dshHome: resolveDshHome(mergedEnv),
-      dshProfile: DEFAULT_SDK_PROFILE,
-      pid: process.pid,
-      runtimePid: worker.client.identity.pid,
-      logFile,
-      startedAt: nowIso(),
-      createdAt: nowIso(),
-      updatedAt: nowIso()
-    };
+    if (!ephemeral) {
+      const jobRecord = {
+        id: jobId,
+        kind: params.kind || "task",
+        title: params.title || "DSH Task",
+        status: "running",
+        phase: "running",
+        workspaceRoot,
+        cwd: worker.cwd,
+        sessionId,
+        provider: worker.provider,
+        model: worker.model,
+        reasoningEffort: worker.reasoningEffort,
+        write: !readOnly,
+        readOnly,
+        governanceMode,
+        resumable: params.resumable !== false,
+        dshHome: resolveDshHome(mergedEnv),
+        dshProfile: DEFAULT_SDK_PROFILE,
+        pid: process.pid,
+        runtimePid: worker.client.identity.pid,
+        logFile,
+        startedAt: nowIso(),
+        createdAt: nowIso(),
+        updatedAt: nowIso()
+      };
 
-    writeJobFile(workspaceRoot, jobId, jobRecord);
-    upsertJob(workspaceRoot, jobRecord);
-    this.jobToSession.set(jobId, sessionId);
+      writeJobFile(workspaceRoot, jobId, jobRecord);
+      upsertJob(workspaceRoot, jobRecord);
+      this.jobToSession.set(jobId, sessionId);
+    }
 
     this.#clearWorkerIdleRecycle(worker);
     worker.readOnly = readOnly;
@@ -718,7 +721,48 @@ export class SessionWorkerPool {
       worker.toolCalls.clear();
     }
     worker.state = "running";
-    upsertSession(workspaceRoot, { sessionId, status: "running", lastJobId: jobId });
+    if (!ephemeral) {
+      upsertSession(workspaceRoot, { sessionId, status: "running", lastJobId: jobId });
+    }
+
+    if (ephemeral) {
+      try {
+        await worker.client.query({ sessionId, contentBlocks });
+        await worker.client.wait({ sessionId });
+        const rawReason = worker.lastTurnReason || "completed";
+        const mapped = mapSdkStopReason(rawReason, { maxTokensAsSuccess: Boolean(params.maxTokensAsSuccess) });
+        const finalResponse = worker.assistantChunks.join("\n").trim();
+        return {
+          jobId: null,
+          sessionId,
+          status: mapped.exitStatus === 0 ? "completed" : "failed",
+          provider: worker.provider,
+          model: worker.model,
+          stopReason: mapped.stopReason,
+          sdkStopReason: mapped.sdkStopReason,
+          finalResponse,
+          exitStatus: mapped.exitStatus,
+          errorMessage: null
+        };
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        return {
+          jobId: null,
+          sessionId,
+          status: "failed",
+          provider: worker.provider,
+          model: worker.model,
+          stopReason: "error",
+          sdkStopReason: "error",
+          finalResponse: "",
+          exitStatus: 1,
+          errorMessage
+        };
+      } finally {
+        this.workers.delete(sessionId);
+        await worker.client.shutdown().catch(() => worker.client.terminate().catch(() => {}));
+      }
+    }
 
     const executeTurn = async () => {
       try {

@@ -31,11 +31,15 @@ node "$DSH_COMPANION" status --all        # every recorded job
 node "$DSH_COMPANION" status <job-id>     # one job
 node "$DSH_COMPANION" status <job-id> --wait --timeout-ms 600000
 node "$DSH_COMPANION" result <job-id>     # the stored output and the DSH session id
-node "$DSH_COMPANION" cancel <job-id>     # terminate the job
+node "$DSH_COMPANION" cancel <job-id>     # terminate the job's isolated SDK session
+node "$DSH_COMPANION" pending             # list waiting_human approval or question interactions
+node "$DSH_COMPANION" respond <id> --approve|--reject|--select "<label>"|--custom "<text>" --wait
+node "$DSH_COMPANION" mode [supervised|delegated]
+node "$DSH_COMPANION" habits show
 ```
 
 Add `--json` for structured output. Every response has the stable top-level keys `jobId`, `status`,
-`sessionId`, `stopReason`, `finalResponse`, and `exitStatus`, using `null` when a key does not apply.
+`sessionId`, `stopReason`, `finalResponse`, and `exitStatus` (plus `sdkStopReason`), using `null` when a key does not apply.
 `status` additionally returns a workspace or single-job snapshot, `result` returns `job` plus the
 full `storedJob`, and `cancel` returns the cancelled job.
 

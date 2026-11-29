@@ -19,7 +19,7 @@ import process from "node:process";
 
 import { terminateProcessTree } from "./process.mjs";
 
-export const DEFAULT_PROFILE = "acp";
+export const DEFAULT_PROFILE = "sdk";
 /**
  * Tie-breaker only, never an assumption. The model catalog is a property of the
  * DSH_HOME and profile: settings.yaml's llm-pi-ai.providers adds routes a

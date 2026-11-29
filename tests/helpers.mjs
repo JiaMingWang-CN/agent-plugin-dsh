@@ -22,6 +22,9 @@ export function libPath(name) {
 /** Absolute path of the companion entry point. */
 export const companionPath = path.join(repoRoot, "scripts", "dsh-companion.mjs");
 
+/** Absolute path of the fake SDK runtime used by isolated tests. */
+export const fakeSdkRuntimePath = path.join(repoRoot, "tests", "fake-sdk-runtime.mjs");
+
 /** A fresh directory under os.tmpdir(); the caller owns it and must clean it up. */
 export function makeTempDir(prefix = "agent-plugin-dsh-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

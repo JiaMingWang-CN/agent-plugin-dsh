@@ -6,8 +6,7 @@ description: Have DeepSeek Harness (DSH) review repository changes. Use only whe
 # Review with DSH
 
 DSH reads the repository itself; the companion sends it a bounded summary of the change. The review
-is a **read-only** request, but that is a prompt contract, not a sandbox — never tell the user the
-files are guaranteed untouched.
+runs with the daemon's **read-only hard gate** enabled (`readOnly: true`, rejecting mutating approval requests at the protocol layer), though this is still not an OS filesystem sandbox.
 
 ## Locating the companion script
 

@@ -38,12 +38,14 @@ import {
   runNodeScript
 } from "../scripts/lib/pi-host.mjs";
 
+import { stopDaemonIfRunning } from "../scripts/lib/daemon/client.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
 const COMPANION = path.join(REPO_ROOT, "scripts", "dsh-companion.mjs");
 const GATE = path.join(REPO_ROOT, "scripts", "stop-review-gate-hook.mjs");
 const ADAPTER = path.join(REPO_ROOT, ".pi", "extensions", "dsh.ts");
-const FAKE_RUNTIME = path.join(HERE, "fake-acp-runtime.mjs");
+const FAKE_RUNTIME = path.join(HERE, "fake-sdk-runtime.mjs");
 const SKILLS = path.join(REPO_ROOT, "skills");
 
 const tempDirs = [];
@@ -124,6 +126,10 @@ test("taskArgs maps every session and option onto the companion argv", () => {
     taskArgs({ task: "x", session: "new", background: true }, cwd),
     ["task", "--fresh", "--background", "--cwd", cwd, "--", "x"]
   );
+  assert.deepEqual(
+    taskArgs({ task: "edit", write: true }, cwd),
+    ["task", "--fresh", "--write", "--wait", "--cwd", cwd, "--", "edit"]
+  );
   // An unresolved "auto" is treated as a fresh run; the adapter always resolves
   // it first, so the builder never has to guess a session.
   assert.deepEqual(taskArgs({ task: "x" }, cwd), ["task", "--fresh", "--wait", "--cwd", cwd, "--", "x"]);
@@ -149,6 +155,11 @@ test("jobsArgs covers list, status, result, and cancel", () => {
   );
   assert.deepEqual(jobsArgs({ action: "result", jobId: "task-1" }, cwd), ["result", "task-1", "--cwd", cwd]);
   assert.deepEqual(jobsArgs({ action: "cancel", jobId: "task-1" }, cwd), ["cancel", "task-1", "--cwd", cwd]);
+  assert.deepEqual(jobsArgs({ action: "pending" }, cwd), ["pending", "--cwd", cwd]);
+  assert.deepEqual(
+    jobsArgs({ action: "respond", interactionId: "apr_1", approve: true, note: "ok", wait: true }, cwd),
+    ["respond", "apr_1", "--approve", "--note", "ok", "--wait", "--cwd", cwd]
+  );
   assert.throws(() => jobsArgs({ action: "bogus" }, cwd), /Unsupported dsh_jobs action/);
   assert.throws(() => jobsArgs({ action: "cancel" }, cwd), /requires jobId/);
   assert.throws(() => jobsArgs({ action: "status", wait: true }, cwd), /requires jobId/);
@@ -509,16 +520,17 @@ async function withFakeRuntime(fn) {
   const previous = {
     DSH_CODEX_DSH_BIN: process.env.DSH_CODEX_DSH_BIN,
     DSH_COMPANION_DATA: process.env.DSH_COMPANION_DATA,
-    FAKE_ACP_SESSION_STORE: process.env.FAKE_ACP_SESSION_STORE,
-    FAKE_ACP_REPLY: process.env.FAKE_ACP_REPLY
+    FAKE_SDK_SESSION_STORE: process.env.FAKE_SDK_SESSION_STORE,
+    FAKE_SDK_REPLY: process.env.FAKE_SDK_REPLY
   };
   process.env.DSH_CODEX_DSH_BIN = FAKE_RUNTIME;
   process.env.DSH_COMPANION_DATA = sandbox.stateRoot;
-  process.env.FAKE_ACP_SESSION_STORE = sandbox.sessionStore;
-  delete process.env.FAKE_ACP_REPLY;
+  process.env.FAKE_SDK_SESSION_STORE = sandbox.sessionStore;
+  delete process.env.FAKE_SDK_REPLY;
   try {
     await fn(sandbox);
   } finally {
+    await stopDaemonIfRunning({ env: { ...process.env, DSH_COMPANION_DATA: sandbox.stateRoot } }).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) {
         delete process.env[key];
@@ -553,7 +565,7 @@ test("the gate blocks once per turn and is rearmed only by new user input", { sk
     const ctx = { cwd: sandbox.workspace, hasUI: true, ui: { setStatus: () => {} } };
 
     await stub.emit("turn_end", { type: "turn_end", turnIndex: 0, message: { role: "assistant", content: [{ type: "text", text: "I implemented the requested change." }], stopReason: "end_turn" } }, ctx);
-    process.env.FAKE_ACP_REPLY = "BLOCK: the change has no tests";
+    process.env.FAKE_SDK_REPLY = "BLOCK: the change has no tests";
     await stub.emit("agent_settled", { type: "agent_settled" }, ctx);
     assert.equal(stub.sent.length, 1, "one block message is injected");
     assert.equal(stub.sent[0].options.triggerTurn, true);
@@ -563,14 +575,14 @@ test("the gate blocks once per turn and is rearmed only by new user input", { sk
     // The follow-up turn settles again carrying stop_hook_active: the hook
     // allows and no second block is sent.
     await stub.emit("turn_end", { type: "turn_end", turnIndex: 1, message: { role: "assistant", content: [{ type: "text", text: "tests added" }], stopReason: "end_turn" } }, ctx);
-    delete process.env.FAKE_ACP_REPLY;
+    delete process.env.FAKE_SDK_REPLY;
     await stub.emit("agent_settled", { type: "agent_settled" }, ctx);
     assert.equal(stub.sent.length, 1, "a second settle in the same turn does not block again");
 
     // Fresh user input rearms the gate.
     await stub.emit("input", { type: "input", text: "thanks", source: "interactive" }, ctx);
     await stub.emit("turn_end", { type: "turn_end", turnIndex: 2, message: { role: "assistant", content: [{ type: "text", text: "I updated the requested files." }], stopReason: "end_turn" } }, ctx);
-    process.env.FAKE_ACP_REPLY = "BLOCK: still unverified";
+    process.env.FAKE_SDK_REPLY = "BLOCK: still unverified";
     await stub.emit("agent_settled", { type: "agent_settled" }, ctx);
     assert.equal(stub.sent.length, 2);
     assert.match(stub.sent[1].message.content, /still unverified/);
@@ -602,7 +614,7 @@ test("an aborted turn never reaches the gate", { skip: tsCapable ? false : "this
     adapter.default(stub.api, {});
     const ctx = { cwd: sandbox.workspace, hasUI: true, ui: { setStatus: () => {} } };
     await stub.emit("turn_end", { type: "turn_end", turnIndex: 0, message: { role: "assistant", content: [{ type: "text", text: "..." }], stopReason: "aborted" } }, ctx);
-    process.env.FAKE_ACP_REPLY = "BLOCK: must not be reached";
+    process.env.FAKE_SDK_REPLY = "BLOCK: must not be reached";
     await stub.emit("agent_settled", { type: "agent_settled" }, ctx);
     assert.equal(stub.sent.length, 0, "a user-interrupted turn is not reviewed");
   });

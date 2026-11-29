@@ -25,11 +25,14 @@ Give foreground calls a generous timeout: a real DSH turn can run for many minut
 
 ```sh
 node "$DSH_COMPANION" setup
+node "$DSH_COMPANION" setup --hermes
 node "$DSH_COMPANION" setup --json
+node "$DSH_COMPANION" mcp config
 ```
 
-The report covers: whether `dsh --version` runs, which profile is used, where
-`DEEPSEEK_API_KEY` resolves from, the per-workspace state directory, and the stop-review-gate flag.
+The report covers: whether `dsh --version` runs, which profile is used (default `sdk`), where
+`DEEPSEEK_API_KEY` resolves from, the per-workspace state directory (`~/.dsh-companion` by default),
+the governance mode (`supervised` or `delegated`), and the stop-review-gate flag.
 
 ## Credential resolution order
 
