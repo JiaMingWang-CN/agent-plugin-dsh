@@ -184,7 +184,8 @@ async function runTurn(session, contentBlocks, options = {}) {
     await sleep(delayMs);
   }
 
-  if (process.env.FAKE_SDK_ASK_APPROVAL && initConfig?.approvalRequests !== false) {
+  const askEveryTurn = process.env.FAKE_SDK_ASK_EVERY_TURN === "1";
+  if (process.env.FAKE_SDK_ASK_APPROVAL && (turnIndex === 0 || askEveryTurn) && initConfig?.approvalRequests !== false) {
     let spec = {
       toolName: "write_file",
       args: { path: path.join(session.cwd, "fake-output.txt"), content: "hello" },
@@ -226,7 +227,7 @@ async function runTurn(session, contentBlocks, options = {}) {
     });
   }
 
-  if (process.env.FAKE_SDK_ASK_QUESTION && initConfig?.capabilities?.userQuestions !== false) {
+  if (process.env.FAKE_SDK_ASK_QUESTION && (turnIndex === 0 || askEveryTurn) && initConfig?.capabilities?.userQuestions !== false) {
     let questions = [
       {
         id: "q1",

@@ -64,6 +64,9 @@ export class DshSdkClient {
     this.#onUserQuestion = options.onUserQuestion || null;
     this.#onNotification = options.onNotification || null;
 
+    child.stdin.on("error", () => {
+      // Ignore EPIPE / broken pipe when a worker is terminated while answering a server request.
+    });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => this.#onData(chunk));
     child.stderr.setEncoding("utf8");
