@@ -14,19 +14,32 @@ import { pathToFileURL } from "node:url";
 import { after, describe, it } from "node:test";
 
 import {
+  STATE_VERSION,
   getConfig,
+  getHermesBinding,
   listJobs,
+  listSessions,
   loadState,
+  resolveDaemonDir,
+  resolveDataRoot,
+  resolveGlobalHabitsDir,
   resolveJobsDir,
   resolveStateDir,
   resolveStateFile,
   saveState,
   setConfig,
+  setHermesBinding,
   upsertJob,
+  upsertSession,
   writeJobFile
 } from "../scripts/lib/state.mjs";
-import { applyTerminalState, createJobProgressUpdater } from "../scripts/lib/tracked-jobs.mjs";
-import { findLatestResumableTaskJob } from "../scripts/lib/job-control.mjs";
+import {
+  WAITING_HUMAN_EXIT_STATUS,
+  applyTerminalState,
+  applyWaitingState,
+  createJobProgressUpdater
+} from "../scripts/lib/tracked-jobs.mjs";
+import { ACTIVE_JOB_STATUSES, findLatestResumableTaskJob, isActiveJobStatus } from "../scripts/lib/job-control.mjs";
 import { resolveWorkspaceRoot } from "../scripts/lib/workspace.mjs";
 import { cleanup, libPath, makeTempDir, runCompanion } from "./helpers.mjs";
 
@@ -96,7 +109,19 @@ describe("lib/state.mjs", () => {
 
   it("loadState returns defaults when no state file exists", () => {
     const { cwd } = makeWorkspace();
-    assert.deepEqual(loadState(cwd), { version: 1, config: { stopReviewGate: false }, jobs: [] });
+    assert.deepEqual(loadState(cwd), {
+      version: 2,
+      config: {
+        stopReviewGate: false,
+        governanceMode: "supervised",
+        defaultProvider: null,
+        defaultModel: null,
+        defaultEffort: null
+      },
+      jobs: [],
+      sessions: [],
+      hermesBinding: null
+    });
     assert.equal(fs.existsSync(resolveStateFile(cwd)), false);
   });
 
@@ -104,7 +129,19 @@ describe("lib/state.mjs", () => {
     const { cwd } = makeWorkspace();
     writeJobFile(cwd, "seed", { id: "seed" });
     fs.writeFileSync(resolveStateFile(cwd), "{ not json", "utf8");
-    assert.deepEqual(loadState(cwd), { version: 1, config: { stopReviewGate: false }, jobs: [] });
+    assert.deepEqual(loadState(cwd), {
+      version: 2,
+      config: {
+        stopReviewGate: false,
+        governanceMode: "supervised",
+        defaultProvider: null,
+        defaultModel: null,
+        defaultEffort: null
+      },
+      jobs: [],
+      sessions: [],
+      hermesBinding: null
+    });
   });
 
   it("upsertJob persists a job that saveState/loadState round-trips", () => {
@@ -128,8 +165,14 @@ describe("lib/state.mjs", () => {
     assert.ok(jobs[0].updatedAt > pinned, "updatedAt is refreshed");
 
     const onDisk = JSON.parse(fs.readFileSync(resolveStateFile(cwd), "utf8"));
-    assert.equal(onDisk.version, 1);
-    assert.deepEqual(onDisk.config, { stopReviewGate: false });
+    assert.equal(onDisk.version, 2);
+    assert.deepEqual(onDisk.config, {
+      stopReviewGate: false,
+      governanceMode: "supervised",
+      defaultProvider: null,
+      defaultModel: null,
+      defaultEffort: null
+    });
     assert.deepEqual(onDisk.jobs.map((job) => job.id), ["job-1"]);
     assert.deepEqual(saveState(cwd, { jobs: [] }).jobs, []);
   });
@@ -266,7 +309,13 @@ describe("lib/state.mjs", () => {
 
   it("setConfig and getConfig round-trip through state.json", () => {
     const { cwd } = makeWorkspace();
-    assert.deepEqual(getConfig(cwd), { stopReviewGate: false });
+    assert.deepEqual(getConfig(cwd), {
+      stopReviewGate: false,
+      governanceMode: "supervised",
+      defaultProvider: null,
+      defaultModel: null,
+      defaultEffort: null
+    });
 
     setConfig(cwd, "stopReviewGate", true);
     assert.equal(getConfig(cwd).stopReviewGate, true);
@@ -277,7 +326,74 @@ describe("lib/state.mjs", () => {
     assert.equal(config.custom, "value");
 
     const onDisk = JSON.parse(fs.readFileSync(resolveStateFile(cwd), "utf8"));
-    assert.deepEqual(onDisk.config, { stopReviewGate: true, custom: "value" });
+    assert.deepEqual(onDisk.config, {
+      stopReviewGate: true,
+      governanceMode: "supervised",
+      defaultProvider: null,
+      defaultModel: null,
+      defaultEffort: null,
+      custom: "value"
+    });
+  });
+
+  it("upgrades v1 state losslessly and persists sessions and hermes bindings", () => {
+    const { dataRoot, cwd } = makeWorkspace();
+    assert.equal(STATE_VERSION, 2);
+    assert.equal(resolveDataRoot({ DSH_COMPANION_DATA: dataRoot }), path.resolve(dataRoot));
+    assert.equal(resolveDaemonDir({ DSH_COMPANION_DATA: dataRoot }), path.join(path.resolve(dataRoot), "daemon"));
+    assert.equal(resolveGlobalHabitsDir({ DSH_COMPANION_DATA: dataRoot }), path.join(path.resolve(dataRoot), "habits"));
+    assert.equal(ACTIVE_JOB_STATUSES.has("waiting_human"), true);
+    assert.equal(isActiveJobStatus("waiting_human"), true);
+    assert.equal(WAITING_HUMAN_EXIT_STATUS, 2);
+
+    const stateFile = resolveStateFile(cwd);
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 1,
+        config: { stopReviewGate: true },
+        jobs: [{ id: "legacy-1", status: "completed", updatedAt: isoAt(1) }]
+      }),
+      "utf8"
+    );
+
+    const migrated = loadState(cwd);
+    assert.equal(migrated.version, 2);
+    assert.equal(migrated.config.stopReviewGate, true);
+    assert.equal(migrated.config.governanceMode, "supervised");
+    assert.equal(migrated.config.defaultProvider, null);
+    assert.equal(migrated.config.defaultModel, null);
+    assert.equal(migrated.config.defaultEffort, null);
+    assert.equal(migrated.jobs.length, 1);
+    assert.deepEqual(migrated.sessions, []);
+    assert.equal(migrated.hermesBinding, null);
+
+    upsertSession(cwd, { sessionId: "ses-1", model: "deepseek-v4-pro", governanceMode: "delegated" });
+    upsertSession(cwd, { sessionId: "ses-1", status: "idle" });
+    const sessions = listSessions(cwd);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].sessionId, "ses-1");
+    assert.equal(sessions[0].model, "deepseek-v4-pro");
+    assert.equal(sessions[0].status, "idle");
+
+    const binding = setHermesBinding(cwd, { sessionKey: "tg:123", platform: "telegram", chatId: "123" });
+    assert.equal(binding.sessionKey, "tg:123");
+    assert.equal(getHermesBinding(cwd).platform, "telegram");
+    assert.equal(setHermesBinding(cwd, null), null);
+    assert.equal(getHermesBinding(cwd), null);
+
+    const baseJob = { id: "wait-1", kind: "task", status: "running", workspaceRoot: cwd };
+    writeJobFile(cwd, baseJob.id, baseJob);
+    upsertJob(cwd, baseJob);
+    const waiting = applyWaitingState(cwd, baseJob.id, {
+      sessionId: "ses-1",
+      pendingInteractions: [{ interactionId: "int-1", kind: "approval" }],
+      summary: "Waiting for approval"
+    });
+    assert.equal(waiting.applied, true);
+    assert.equal(waiting.job.status, "waiting_human");
+    assert.equal(waiting.job.pendingInteractions.length, 1);
   });
 
   it("the companion honors DSH_COMPANION_DATA and resolves the same state dir name", (t) => {

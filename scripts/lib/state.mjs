@@ -5,12 +5,12 @@ import path from "node:path";
 
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
-const STATE_VERSION = 1;
+export const STATE_VERSION = 2;
 const PLUGIN_DATA_ENV = "DSH_COMPANION_DATA";
-const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "dsh-companion");
 const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
+const MAX_SESSIONS = 100;
 const LOCK_FILE_NAME = ".state.lock";
 const LOCK_WAIT_MS = 10;
 const LOCK_OWNER_GRACE_MS = 1000;
@@ -26,13 +26,35 @@ function defaultState() {
   return {
     version: STATE_VERSION,
     config: {
-      stopReviewGate: false
+      stopReviewGate: false,
+      governanceMode: "supervised",
+      defaultProvider: null,
+      defaultModel: null,
+      defaultEffort: null
     },
-    jobs: []
+    jobs: [],
+    sessions: [],
+    hermesBinding: null
   };
 }
 
-export function resolveStateDir(cwd) {
+export function resolveDataRoot(env = process.env) {
+  const configured = env?.[PLUGIN_DATA_ENV];
+  if (typeof configured === "string" && configured.trim()) {
+    return path.resolve(configured.trim());
+  }
+  return path.join(os.homedir(), ".dsh-companion");
+}
+
+export function resolveDaemonDir(env = process.env) {
+  return path.join(resolveDataRoot(env), "daemon");
+}
+
+export function resolveGlobalHabitsDir(env = process.env) {
+  return path.join(resolveDataRoot(env), "habits");
+}
+
+export function resolveStateDir(cwd, env = process.env) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   let canonicalWorkspaceRoot = workspaceRoot;
   try {
@@ -44,21 +66,19 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
+  return path.join(resolveDataRoot(env), "state", `${slug}-${hash}`);
 }
 
-export function resolveStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), STATE_FILE_NAME);
+export function resolveStateFile(cwd, env = process.env) {
+  return path.join(resolveStateDir(cwd, env), STATE_FILE_NAME);
 }
 
-export function resolveJobsDir(cwd) {
-  return path.join(resolveStateDir(cwd), JOBS_DIR_NAME);
+export function resolveJobsDir(cwd, env = process.env) {
+  return path.join(resolveStateDir(cwd, env), JOBS_DIR_NAME);
 }
 
-export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
+export function ensureStateDir(cwd, env = process.env) {
+  fs.mkdirSync(resolveJobsDir(cwd, env), { recursive: true });
 }
 
 function sleepSync(milliseconds) {
@@ -153,7 +173,8 @@ export function withStateLock(cwd, action) {
   }
 }
 
-function writeJsonAtomically(filePath, value) {
+export function writeJsonAtomically(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temporary = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
     fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -176,22 +197,38 @@ function writeJsonAtomically(filePath, value) {
   }
 }
 
-export function loadState(cwd) {
-  const stateFile = resolveStateFile(cwd);
+function normalizeHermesBinding(binding) {
+  if (!binding || typeof binding !== "object" || typeof binding.sessionKey !== "string" || !binding.sessionKey.trim()) {
+    return null;
+  }
+  return {
+    sessionKey: binding.sessionKey.trim(),
+    platform: typeof binding.platform === "string" && binding.platform.trim() ? binding.platform.trim() : null,
+    chatId: typeof binding.chatId === "string" && binding.chatId.trim() ? binding.chatId.trim() : null,
+    updatedAt: typeof binding.updatedAt === "string" && binding.updatedAt.trim() ? binding.updatedAt : nowIso()
+  };
+}
+
+export function loadState(cwd, env = process.env) {
+  const stateFile = resolveStateFile(cwd, env);
   if (!fs.existsSync(stateFile)) {
     return defaultState();
   }
 
   try {
     const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const defaults = defaultState();
     return {
-      ...defaultState(),
+      ...defaults,
       ...parsed,
+      version: STATE_VERSION,
       config: {
-        ...defaultState().config,
+        ...defaults.config,
         ...(parsed.config ?? {})
       },
-      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
+      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      hermesBinding: normalizeHermesBinding(parsed.hermesBinding)
     };
   } catch {
     return defaultState();
@@ -204,6 +241,13 @@ function pruneJobs(jobs) {
     .slice(0, MAX_JOBS);
 }
 
+function pruneSessions(sessions) {
+  return [...sessions]
+    .filter((entry) => entry && typeof entry.sessionId === "string" && entry.sessionId.trim())
+    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
+    .slice(0, MAX_SESSIONS);
+}
+
 function removeFileIfExists(filePath) {
   if (filePath && fs.existsSync(filePath)) {
     fs.unlinkSync(filePath);
@@ -211,20 +255,25 @@ function removeFileIfExists(filePath) {
 }
 
 function saveStateUnlocked(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
+  const previous = loadState(cwd);
   ensureStateDir(cwd);
   const nextJobs = pruneJobs(state.jobs ?? []);
+  const nextSessions = pruneSessions(state.sessions ?? previous.sessions ?? []);
+  const nextHermesBinding =
+    state.hermesBinding === undefined ? previous.hermesBinding : normalizeHermesBinding(state.hermesBinding);
   const nextState = {
     version: STATE_VERSION,
     config: {
       ...defaultState().config,
       ...(state.config ?? {})
     },
-    jobs: nextJobs
+    jobs: nextJobs,
+    sessions: nextSessions,
+    hermesBinding: nextHermesBinding
   };
 
   const retainedIds = new Set(nextJobs.map((job) => job.id));
-  for (const job of previousJobs) {
+  for (const job of previous.jobs) {
     if (retainedIds.has(job.id)) {
       continue;
     }
@@ -317,4 +366,50 @@ export function resolveJobLogFile(cwd, jobId) {
 export function resolveJobFile(cwd, jobId) {
   ensureStateDir(cwd);
   return path.join(resolveJobsDir(cwd), `${jobId}.json`);
+}
+
+export function upsertSession(cwd, patch) {
+  if (!patch || typeof patch.sessionId !== "string" || !patch.sessionId.trim()) {
+    throw new Error("upsertSession requires a non-empty sessionId.");
+  }
+  let savedRecord = null;
+  updateState(cwd, (state) => {
+    const timestamp = nowIso();
+    const sessionId = patch.sessionId.trim();
+    const existingIndex = state.sessions.findIndex((entry) => entry.sessionId === sessionId);
+    if (existingIndex === -1) {
+      savedRecord = {
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        ...patch,
+        sessionId
+      };
+      state.sessions.unshift(savedRecord);
+      return;
+    }
+    savedRecord = {
+      ...state.sessions[existingIndex],
+      ...patch,
+      sessionId,
+      updatedAt: timestamp
+    };
+    state.sessions[existingIndex] = savedRecord;
+  });
+  return savedRecord;
+}
+
+export function listSessions(cwd) {
+  return loadState(cwd).sessions;
+}
+
+export function setHermesBinding(cwd, binding) {
+  const normalized = binding == null ? null : normalizeHermesBinding({ ...binding, updatedAt: nowIso() });
+  updateState(cwd, (state) => {
+    state.hermesBinding = normalized;
+  });
+  return normalized;
+}
+
+export function getHermesBinding(cwd) {
+  return loadState(cwd).hermesBinding ?? null;
 }

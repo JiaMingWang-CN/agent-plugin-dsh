@@ -13,8 +13,10 @@ export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
 }
 
+export const ACTIVE_JOB_STATUSES = new Set(["queued", "running", "waiting_human"]);
+
 export function isActiveJobStatus(status) {
-  return status === "queued" || status === "running";
+  return ACTIVE_JOB_STATUSES.has(status);
 }
 
 function stripLogPrefix(line) {

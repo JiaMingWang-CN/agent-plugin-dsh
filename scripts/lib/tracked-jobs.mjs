@@ -5,6 +5,7 @@ import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, withStateLoc
 
 /** Statuses that no later writer may overwrite. */
 export const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+export const WAITING_HUMAN_EXIT_STATUS = 2;
 
 export function nowIso() {
   return new Date().toISOString();
@@ -90,6 +91,41 @@ export function applyTerminalState(workspaceRoot, jobId, patch) {
       result: next.result ?? null,
       errorMessage: next.errorMessage ?? null,
       completedAt: next.completedAt ?? null
+    });
+    return { applied: true, job: next };
+  });
+}
+
+export function applyWaitingState(workspaceRoot, jobId, patch) {
+  return withStateLock(workspaceRoot, () => {
+    const existing = readStoredJobOrNull(workspaceRoot, jobId);
+    if (existing && TERMINAL_STATUSES.has(existing.status)) {
+      return { applied: false, job: existing };
+    }
+    const timestamp = nowIso();
+    const pendingInteractions = Array.isArray(patch?.pendingInteractions) ? patch.pendingInteractions : [];
+    const next = {
+      ...(existing ?? { id: jobId, workspaceRoot, createdAt: timestamp }),
+      status: "waiting_human",
+      phase: "waiting_human",
+      sessionId: patch?.sessionId ?? existing?.sessionId ?? null,
+      pendingInteractions,
+      pendingInteractionIds: pendingInteractions.map((item) => item?.interactionId ?? item?.id).filter(Boolean),
+      summary: patch?.summary ?? existing?.summary ?? null,
+      logFile: patch?.logFile ?? existing?.logFile ?? null,
+      exitStatus: WAITING_HUMAN_EXIT_STATUS,
+      updatedAt: timestamp
+    };
+    writeJobFile(workspaceRoot, jobId, next);
+    upsertJob(workspaceRoot, {
+      id: jobId,
+      status: next.status,
+      phase: next.phase,
+      sessionId: next.sessionId,
+      pendingInteractionIds: next.pendingInteractionIds,
+      summary: next.summary,
+      logFile: next.logFile,
+      exitStatus: WAITING_HUMAN_EXIT_STATUS
     });
     return { applied: true, job: next };
   });
