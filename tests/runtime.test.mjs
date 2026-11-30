@@ -320,18 +320,30 @@ test("mode, habits, models, daemon, and transfer subcommands work end-to-end", (
   assert.equal(ansQ.status, 0, ansQ.stderr);
   assert.match(JSON.parse(ansQ.stdout).finalResponse, /plan_confirm_42/);
 
-  // Minor #5: --dsh-profile is forwarded on task --analyze and review
+  // Minor #5: --dsh-profile is forwarded on task --analyze (both passes), review, and stop-review-gate
   initGitRepo(sandbox.workspace);
   writeFile(sandbox.workspace, "tracked.txt", "profile test\n");
-  const analyzedProf = sandbox.run(["task", "--analyze", "--dsh-profile", "custom-sdk", "--wait", "--json", "check profile"]);
+  const analyzedProf = sandbox.run(
+    ["task", "--analyze", "--dsh-profile", "custom-sdk", "--wait", "--json", "check profile"],
+    { env: { FAKE_SDK_ECHO_PROFILE: "1" } }
+  );
   assert.equal(analyzedProf.status, 0, analyzedProf.stderr);
-  const analyzedJobId = JSON.parse(analyzedProf.stdout).jobId;
-  const analyzedJob = JSON.parse(sandbox.run(["status", analyzedJobId, "--json"]).stdout).job;
+  const analyzedParsed = JSON.parse(analyzedProf.stdout);
+  const analyzedJob = JSON.parse(sandbox.run(["status", analyzedParsed.jobId, "--json"]).stdout).job;
   assert.equal(analyzedJob.dshProfile, "custom-sdk");
+  const profileMatches = String(analyzedParsed.finalResponse || "").match(/\[profile:custom-sdk\]/g) || [];
+  assert.ok(profileMatches.length >= 2, `expected both analyze passes to receive custom-sdk, got: ${analyzedParsed.finalResponse}`);
 
   const reviewProf = sandbox.run(["review", "--dsh-profile", "custom-sdk", "--wait", "--json"]);
   assert.equal(reviewProf.status, 0, reviewProf.stderr);
   const reviewJobId = JSON.parse(reviewProf.stdout).jobId;
   const reviewJob = JSON.parse(sandbox.run(["status", reviewJobId, "--json"]).stdout).job;
   assert.equal(reviewJob.dshProfile, "custom-sdk");
+
+  const gateProf = sandbox.run(
+    ["stop-review-gate", "--dsh-profile", "custom-sdk", "--json", "check gate profile"],
+    { env: { FAKE_SDK_ECHO_PROFILE: "1" } }
+  );
+  assert.equal(gateProf.status, 0, gateProf.stderr);
+  assert.match(JSON.parse(gateProf.stdout).finalResponse, /\[profile:custom-sdk\]/);
 });

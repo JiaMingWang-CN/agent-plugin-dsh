@@ -405,10 +405,21 @@ class DaemonEventBridge:
         if not tokens or tokens[0] == "status":
             q = urllib.parse.quote(target_cwd, safe="")
             snap = self._request_json("GET", f"/v1/jobs?cwd={q}", auto_start=True)
-            running = len(snap.get("running") or [])
+            running_jobs = snap.get("running") or []
+            running = len(running_jobs)
             mode = (snap.get("config") or {}).get("governanceMode", "supervised")
+            mode_payload: Dict[str, Any] = {"cwd": target_cwd}
+            active_session_id = None
+            if len(tokens) >= 3 and tokens[1] == "--session":
+                active_session_id = tokens[2]
+            elif len(tokens) >= 2 and not tokens[1].startswith("-"):
+                active_session_id = tokens[1]
+            elif running_jobs and isinstance(running_jobs[0], dict) and running_jobs[0].get("sessionId"):
+                active_session_id = running_jobs[0]["sessionId"]
+            if active_session_id:
+                mode_payload["sessionId"] = active_session_id
             try:
-                mode_info = self._request_json("POST", "/v1/mode", {"cwd": target_cwd}, auto_start=True)
+                mode_info = self._request_json("POST", "/v1/mode", mode_payload, auto_start=True)
                 if mode_info.get("governanceMode"):
                     mode = mode_info["governanceMode"]
             except Exception:

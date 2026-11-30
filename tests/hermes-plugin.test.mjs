@@ -253,12 +253,31 @@ job4 = daemon_get(f"/v1/jobs/{res4['jobId']}?cwd={ws}&wait=1&timeoutMs=5000")
 assert job4["job"]["status"] == "completed", f"expected completed after /dsh answer, got {job4}"
 assert "custom_q_77" in job4["job"]["result"]["finalResponse"]
 
-# M4 tail: /dsh status must reflect effective global governance mode on a fresh workspace
+# M4 tail: /dsh status must reflect 3-tier priority (session > workspace > global > supervised)
 fresh_ws = os.path.join(os.path.dirname(ws), "fresh-global-mode-ws")
 os.makedirs(fresh_ws, exist_ok=True)
 bridge.handle_dsh_command("mode delegated --global", cwd=ws)
 status_out = bridge.handle_dsh_command("status", cwd=fresh_ws)
 assert "mode=delegated" in status_out, f"expected global mode=delegated in /dsh status, got: {status_out}"
+
+# Workspace override beats global
+bridge.handle_dsh_command("mode supervised", cwd=fresh_ws)
+ws_status_out = bridge.handle_dsh_command("status", cwd=fresh_ws)
+assert "mode=supervised" in ws_status_out, f"expected workspace mode=supervised in /dsh status, got: {ws_status_out}"
+
+# Active session override beats workspace
+slow_bg = daemon_post("/v1/runs", {
+    "cwd": fresh_ws,
+    "prompt": "slow session mode check",
+    "readOnly": True,
+    "wait": False,
+    "env": {"FAKE_SDK_DELAY_MS": "15000", "FAKE_SDK_REPLY": "SLOW-DONE"}
+})
+active_sid = slow_bg["sessionId"]
+daemon_post("/v1/mode", {"cwd": fresh_ws, "governanceMode": "delegated", "scope": "session", "sessionId": active_sid})
+session_status_out = bridge.handle_dsh_command("status", cwd=fresh_ws)
+daemon_post(f"/v1/jobs/{slow_bg['jobId']}/cancel", {"cwd": fresh_ws})
+assert "mode=delegated" in session_status_out, f"expected active session mode=delegated in /dsh status, got: {session_status_out}"
 
 bridge.stop()
 print("HERMES_BRIDGE_OK")

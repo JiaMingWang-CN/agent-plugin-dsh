@@ -158,7 +158,10 @@ function pickReplyText(promptText, imageCount, turnIndex) {
     return process.env.FAKE_SDK_REPLY;
   }
   const imgSuffix = imageCount > 0 ? ` [images:${imageCount}]` : "";
-  return `SDK reply (${initConfig?.provider}/${initConfig?.model}): ${promptText}${imgSuffix}`;
+  const profileIdx = argv.indexOf("--profile");
+  const profileVal = profileIdx >= 0 && argv[profileIdx + 1] ? argv[profileIdx + 1] : "sdk";
+  const profileSuffix = process.env.FAKE_SDK_ECHO_PROFILE === "1" ? ` [profile:${profileVal}]` : "";
+  return `SDK reply (${initConfig?.provider}/${initConfig?.model}): ${promptText}${imgSuffix}${profileSuffix}`;
 }
 
 async function runTurn(session, contentBlocks, options = {}) {
