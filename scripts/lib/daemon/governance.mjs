@@ -70,7 +70,7 @@ const SHELL_TOOLS = new Set([
 ]);
 
 const COMPOUND_SHELL_RE = /[;&|`<>]|\$\(|\r|\n/;
-const ENV_VAR_EXPANSION_RE = /\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|%[A-Za-z_][A-Za-z0-9_]*%|\$env:[A-Za-z_]/i;
+const ENV_VAR_EXPANSION_RE = /\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9?@$*#!])|\$\{[^}]+\}|%[A-Za-z_][A-Za-z0-9_]*%|\$env:[A-Za-z_]/i;
 const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "branch", "rev-parse", "ls-files"]);
 const FILE_READ_COMMANDS = new Set(["cat", "head", "tail", "wc", "ls", "dir"]);
 const SEARCH_COMMANDS = new Set(["rg", "ripgrep", "grep"]);
@@ -375,11 +375,17 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
     }
   }
 
-  // Extract positional (non-flag) arguments and file-valued flags (including attached -f<path> and --file=<path>)
+  // Extract positional (non-flag) arguments and file-valued flags (including POSIX short-option clusters)
   const positionals = [];
   const fileFlagPaths = [];
   let hasPatternFlag = false;
-  const VALUE_FLAGS = new Set(["-n", "-c", "-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C", "-e", "--regexp", "-f", "--file", "--files-from"]);
+  const isSearch = SEARCH_COMMANDS.has(cmd);
+  const SEARCH_BOOL_SHORT_FLAGS = new Set([
+    "i", "n", "H", "h", "l", "L", "c", "v", "w", "x", "F", "E", "P", "s", "q", "S", "u", "z", "r", "R", "a", "I", "b"
+  ]);
+  const SEARCH_NUM_SHORT_FLAGS = new Set(["m", "A", "B", "C", "d", "M", "j"]);
+  const SEARCH_TYPE_SHORT_FLAGS = new Set(["t", "T"]);
+  const LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--max-count", "--after-context", "--before-context", "--context"]);
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -387,17 +393,19 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
       positionals.push(...args.slice(i + 1));
       break;
     }
-    if (arg.startsWith("-")) {
+    if (arg.startsWith("--")) {
       const lower = arg.toLowerCase();
-      if (arg === "-e" || arg.startsWith("-e") || lower === "--regexp" || lower.startsWith("--regexp=")) {
+      if (lower === "--regexp" || lower.startsWith("--regexp=")) {
         hasPatternFlag = true;
-        if ((arg === "-e" || lower === "--regexp") && i + 1 < args.length) {
+        if (lower === "--regexp" && i + 1 < args.length) {
           i += 1;
         }
         continue;
       }
-      if (arg === "-f" || lower === "--file" || lower === "--files-from") {
-        hasPatternFlag = true;
+      if (lower === "--file" || lower === "--files-from") {
+        if (lower === "--file") {
+          hasPatternFlag = true;
+        }
         if (i + 1 < args.length) {
           fileFlagPaths.push(args[i + 1]);
           i += 1;
@@ -413,13 +421,101 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
         fileFlagPaths.push(arg.slice("--files-from=".length));
         continue;
       }
-      if (arg.startsWith("-f") && arg.length > 2) {
-        hasPatternFlag = true;
-        fileFlagPaths.push(arg.slice(2));
+      if (lower.startsWith("--glob=") || lower.startsWith("--iglob=")) {
+        fileFlagPaths.push(arg.slice(arg.indexOf("=") + 1));
         continue;
       }
-      if (VALUE_FLAGS.has(arg) && i + 1 < args.length) {
+      if ((lower === "--glob" || lower === "--iglob") && i + 1 < args.length) {
+        fileFlagPaths.push(args[i + 1]);
         i += 1;
+        continue;
+      }
+      if (LONG_VALUE_FLAGS.has(lower) && i + 1 < args.length) {
+        i += 1;
+        continue;
+      }
+      if ((cmd === "head" || cmd === "tail") && (lower === "--lines" || lower === "--bytes") && i + 1 < args.length) {
+        if (/^[+-]?\d+[bkmgtpezy]?$/i.test(args[i + 1])) {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      if (isSearch) {
+        // Walk POSIX short-option cluster char-by-char; fail-safe high on unknown short flags
+        for (let k = 1; k < arg.length; k += 1) {
+          const ch = arg[k];
+          const rest = arg.slice(k + 1);
+          if (ch === "e") {
+            hasPatternFlag = true;
+            if (!rest) {
+              if (i + 1 >= args.length) {
+                return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: `missing value for -e in "${arg}"` };
+              }
+              i += 1;
+            }
+            break;
+          }
+          if (ch === "f" || ch === "g") {
+            if (ch === "f") {
+              hasPatternFlag = true;
+            }
+            let val = rest;
+            if (!val) {
+              if (i + 1 >= args.length) {
+                return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: `missing value for -${ch} in "${arg}"` };
+              }
+              val = args[i + 1];
+              i += 1;
+            }
+            fileFlagPaths.push(val);
+            break;
+          }
+          if (SEARCH_NUM_SHORT_FLAGS.has(ch)) {
+            let val = rest;
+            if (!val) {
+              if (i + 1 >= args.length) {
+                return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: `missing value for -${ch} in "${arg}"` };
+              }
+              val = args[i + 1];
+              i += 1;
+            }
+            if (!/^\d+$/.test(val)) {
+              return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: `non-numeric value "${val}" for -${ch}` };
+            }
+            break;
+          }
+          if (SEARCH_TYPE_SHORT_FLAGS.has(ch)) {
+            let val = rest;
+            if (!val) {
+              if (i + 1 >= args.length) {
+                return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: `missing value for -${ch} in "${arg}"` };
+              }
+              val = args[i + 1];
+              i += 1;
+            }
+            if (!/^[A-Za-z0-9_+-]+$/.test(val)) {
+              return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: `unsafe value "${val}" for -${ch}` };
+            }
+            break;
+          }
+          if (SEARCH_BOOL_SHORT_FLAGS.has(ch)) {
+            continue;
+          }
+          return {
+            risk: "high",
+            isWriteOrMutating: false,
+            category: "shell-read-restricted",
+            reason: `unrecognized short flag "-${ch}" in "${arg}" on ${cmd}`
+          };
+        }
+        continue;
+      }
+      if ((cmd === "head" || cmd === "tail") && (arg === "-n" || arg === "-c") && i + 1 < args.length) {
+        if (/^[+-]?\d+[bkmgtpezy]?$/i.test(args[i + 1])) {
+          i += 1;
+        }
       }
       continue;
     }
@@ -428,7 +524,7 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
 
   // For rg/grep, first positional is the search pattern unless a pattern flag (-e/-f/--regexp/--file) was used
   let pathArgs = [...fileFlagPaths];
-  if (SEARCH_COMMANDS.has(cmd)) {
+  if (isSearch) {
     pathArgs.push(...(hasPatternFlag ? positionals : positionals.slice(1)));
   } else {
     pathArgs.push(...positionals);
@@ -485,21 +581,15 @@ function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScri
     for (const arg of rest) {
       const lower = arg.toLowerCase();
       if (
-        arg === "-r" ||
-        lower === "--require" ||
-        lower.startsWith("--require=") ||
-        lower === "--import" ||
-        lower.startsWith("--import=") ||
-        lower === "--loader" ||
-        lower.startsWith("--loader=") ||
-        lower === "--experimental-loader" ||
-        lower.startsWith("--experimental-loader=") ||
-        arg === "-e" ||
-        lower === "--eval" ||
-        lower.startsWith("--eval=") ||
-        arg === "-p" ||
-        lower === "--print" ||
-        lower.startsWith("--print=") ||
+        arg.startsWith("-r") ||
+        lower.startsWith("--require") ||
+        lower.startsWith("--import") ||
+        lower.startsWith("--loader") ||
+        lower.startsWith("--experimental-loader") ||
+        arg.startsWith("-e") ||
+        lower.startsWith("--eval") ||
+        arg.startsWith("-p") ||
+        lower.startsWith("--print") ||
         lower.startsWith("--env-file")
       ) {
         return { risk: "high", isWriteOrMutating: true, category: "node-restricted-flag", reason: `restricted node flag "${arg}"` };
@@ -521,11 +611,14 @@ function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScri
       if (
         lower === "--prefix" ||
         lower.startsWith("--prefix=") ||
-        tok === "-C" ||
+        tok.startsWith("-C") ||
         lower === "--dir" ||
         lower.startsWith("--dir=") ||
         lower === "--cwd" ||
-        lower.startsWith("--cwd=")
+        lower.startsWith("--cwd=") ||
+        lower === "--filter" ||
+        lower.startsWith("--filter=") ||
+        tok.startsWith("-F")
       ) {
         return { risk: "high", isWriteOrMutating: true, category: "shell-pkg-dir-override", reason: `restricted directory flag "${tok}"` };
       }
@@ -565,7 +658,17 @@ function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScri
   if (cmd === "pytest") {
     for (const arg of tokens.slice(1)) {
       const lower = arg.toLowerCase();
-      if (lower === "--rootdir" || lower.startsWith("--rootdir=") || lower === "-c" || lower.startsWith("--confcutdir")) {
+      if (
+        lower === "--rootdir" ||
+        lower.startsWith("--rootdir=") ||
+        lower === "-c" ||
+        lower.startsWith("--confcutdir") ||
+        arg.startsWith("-o") ||
+        lower === "--override-ini" ||
+        lower.startsWith("--override-ini=") ||
+        lower === "--import-mode" ||
+        lower.startsWith("--import-mode=")
+      ) {
         return { risk: "high", isWriteOrMutating: true, category: "pytest-restricted-flag", reason: `restricted pytest flag "${arg}"` };
       }
       if (!arg.startsWith("-")) {
