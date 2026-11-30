@@ -102,6 +102,48 @@ describe("governance: read-only gate, risk classifier & routing", () => {
       assert.equal(res.risk, "high", `expected high risk for: ${unsafeCmd}`);
     }
 
+    // C1 bypass vectors: destructive find, git --output/-c, credential reads, yarn publish, node --test -r
+    for (const bypassCmd of [
+      "find . -delete",
+      "find . -exec rm -rf {} +",
+      "git diff --output=.env",
+      "git -c core.fsmonitor=evil status",
+      "cat ~/.ssh/id_rsa",
+      "cat .env",
+      "rg KEY ~/.dsh",
+      "yarn publish",
+      "yarn add malicious-pkg",
+      "yarn dlx foo",
+      "node --test -r ./evil.cjs",
+      "node --test --import ./evil.mjs",
+      "node --test -e \"process.exit(0)\""
+    ]) {
+      const res = classifyApprovalRequest({
+        toolName: "run_command",
+        args: { command: bypassCmd },
+        sessionCwd: ws,
+        allowedScripts: ["test"]
+      });
+      assert.equal(res.risk, "high", `C1 bypass vector must be high risk: ${bypassCmd}`);
+    }
+
+    // Legitimate in-workspace read and yarn run test stay low risk
+    for (const legitCmd of ["cat src/index.mjs", "rg TODO src/", "yarn test", "yarn run test"]) {
+      const res = classifyApprovalRequest({
+        toolName: "run_command",
+        args: { command: legitCmd },
+        sessionCwd: ws,
+        allowedScripts: ["test"]
+      });
+      assert.equal(res.risk, "low", `expected low risk for: ${legitCmd}`);
+    }
+
+    // M6: Windows NTFS ADS, trailing dot, and additional sensitive credential files
+    for (const sens of [".env::$DATA", ".env.", ".npmrc", ".pypirc", ".netrc", "id_ecdsa", "kubeconfig", ".kube/config"]) {
+      const check = isPathConfinedToWorkspace(path.join(ws, sens), ws);
+      assert.equal(check.sensitive, true, `M6 sensitive pattern must be caught: ${sens}`);
+    }
+
     // Unknown tool defaults to high risk & mutating
     const unknown = classifyApprovalRequest({
       toolName: "custom_exotic_tool",

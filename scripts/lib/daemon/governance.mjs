@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const SENSITIVE_NAME_PATTERNS = [
@@ -7,14 +8,27 @@ const SENSITIVE_NAME_PATTERNS = [
   /\.key$/i,
   /\.p12$/i,
   /\.pfx$/i,
-  /^id_rsa(\.pub)?$/i,
-  /^id_ed25519(\.pub)?$/i,
+  /\.jks$/i,
+  /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/i,
   /^authorized_keys$/i,
+  /^\.npmrc$/i,
+  /^\.pypirc$/i,
+  /^\.netrc$/i,
+  /^_netrc$/i,
+  /^kubeconfig(\..+)?$/i,
   /secret/i,
   /credential/i
 ];
 
-const SENSITIVE_DIR_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".hermes", ".dsh", ".dsh-companion"]);
+const SENSITIVE_DIR_SEGMENTS = new Set([
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".hermes",
+  ".dsh",
+  ".dsh-companion"
+]);
 
 const READ_ONLY_TOOLS = new Set([
   "read_file",
@@ -56,25 +70,42 @@ const SHELL_TOOLS = new Set([
 ]);
 
 const COMPOUND_SHELL_RE = /[;&|`<>]|\$\(|\r|\n/;
-const READ_ONLY_COMMAND_PATTERNS = [
-  /^git\s+(status|diff|log|show|branch|rev-parse|ls-files)(\s|$)/i,
-  /^(rg|ripgrep|grep|ls|dir|pwd|cat|head|tail|wc|find|which|where)(\s|$)/i
-];
-const SAFE_TEST_BUILD_PATTERNS = [
-  /^node\s+--test(\s|$)/i,
-  /^npm\s+(test|run\s+[A-Za-z0-9:_-]+)(\s|$)/i,
-  /^pnpm\s+(test|run\s+[A-Za-z0-9:_-]+)(\s|$)/i,
-  /^yarn\s+(test|[A-Za-z0-9:_-]+)(\s|$)/i,
-  /^npx\s+(tsc|eslint|prettier|vitest|jest)(\s|$)/i,
-  /^pytest(\s|$)/i,
-  /^cargo\s+(test|check|clippy|build)(\s|$)/i,
-  /^go\s+(test|vet|build)(\s|$)/i
-];
+const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "branch", "rev-parse", "ls-files"]);
+const FILE_READ_COMMANDS = new Set(["cat", "head", "tail", "wc", "ls", "dir"]);
+const SEARCH_COMMANDS = new Set(["rg", "ripgrep", "grep"]);
+const NO_PATH_READ_COMMANDS = new Set(["pwd", "which", "where"]);
+const SAFE_NPX_TOOLS = new Set(["tsc", "eslint", "prettier", "vitest", "jest"]);
 
 const CRITICAL_QUESTION_KEYWORDS = /\b(delete|destroy|drop|reset|force|push|publish|billing|payment|production|prod|scope|remove|permission|approve|sign.?off)\b|删除|破坏|强制|推送|发布|付费|权限|方案审批|确认/i;
 
+function expandTilde(rawPath) {
+  const s = String(rawPath || "");
+  if (s === "~") {
+    return os.homedir();
+  }
+  if (s.startsWith("~/") || s.startsWith("~\\")) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+function stripWindowsStreamAndTrailing(segment) {
+  let clean = String(segment || "");
+  // Strip NTFS Alternate Data Streams (e.g. .env::$DATA or .env:stream) except Windows drive letters (C:)
+  if (!/^[A-Za-z]:$/.test(clean)) {
+    const colonIdx = clean.indexOf(":");
+    if (colonIdx > 0) {
+      clean = clean.slice(0, colonIdx);
+    }
+  }
+  // Windows silently strips trailing dots and spaces when resolving filenames (.env. -> .env)
+  clean = clean.replace(/[. ]+$/, "");
+  return clean;
+}
+
 function canonicalizePath(targetPath) {
-  const absolute = path.resolve(targetPath);
+  const expanded = expandTilde(targetPath);
+  const absolute = path.resolve(expanded);
   const tailSegments = [];
   let cursor = absolute;
 
@@ -102,18 +133,29 @@ function normalizeForBoundaryCompare(filePath) {
 }
 
 function isSensitivePath(filePath) {
-  const normalized = path.resolve(filePath);
-  const parts = normalized.split(/[\\/]+/).filter(Boolean);
+  const raw = expandTilde(filePath);
+  const normalized = path.resolve(raw);
+  const parts = normalized.split(/[\\/]+/).filter(Boolean).map(stripWindowsStreamAndTrailing);
   for (const segment of parts) {
     if (SENSITIVE_DIR_SEGMENTS.has(segment.toLowerCase())) {
       return true;
     }
   }
-  const base = path.basename(normalized);
-  for (const pattern of SENSITIVE_NAME_PATTERNS) {
-    if (pattern.test(base)) {
-      return true;
+  const base = stripWindowsStreamAndTrailing(path.basename(normalized));
+  const rawBase = stripWindowsStreamAndTrailing(path.basename(raw));
+  for (const candidateBase of [base, rawBase]) {
+    if (!candidateBase) {
+      continue;
     }
+    for (const pattern of SENSITIVE_NAME_PATTERNS) {
+      if (pattern.test(candidateBase)) {
+        return true;
+      }
+    }
+  }
+  // Detect ~/.kube/config or kube/config
+  if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === "config" && parts[parts.length - 2].toLowerCase() === ".kube") {
+    return true;
   }
   for (const segment of parts.slice(-3)) {
     if (/secret|credential|private.?key/i.test(segment)) {
@@ -134,15 +176,16 @@ export function isPathConfinedToWorkspace(targetPath, sessionCwd) {
     };
   }
 
+  const expanded = expandTilde(rawTarget);
   const baseCwd = canonicalizePath(sessionCwd || process.cwd());
-  const candidate = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(baseCwd, rawTarget);
+  const candidate = path.isAbsolute(expanded) ? expanded : path.resolve(baseCwd, expanded);
   const resolvedPath = canonicalizePath(candidate);
 
   const normBase = normalizeForBoundaryCompare(baseCwd);
   const normResolved = normalizeForBoundaryCompare(resolvedPath);
   const relative = path.relative(normBase, normResolved);
   const confined = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-  const sensitive = isSensitivePath(resolvedPath) || isSensitivePath(candidate);
+  const sensitive = isSensitivePath(resolvedPath) || isSensitivePath(candidate) || isSensitivePath(rawTarget);
 
   if (!confined) {
     return {
@@ -192,7 +235,157 @@ function extractShellCommand(args) {
   return null;
 }
 
-function classifyShellCommand(command, allowedScripts = []) {
+function tokenizeShellCommand(command) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        i += 1;
+        current += command[i];
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (quote) {
+    return null; // Unterminated quote -> unsafe
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function checkCommandPaths(paths, sessionCwd) {
+  for (const p of paths) {
+    const check = isPathConfinedToWorkspace(p, sessionCwd);
+    if (!check.confined || check.sensitive) {
+      return check;
+    }
+  }
+  return null;
+}
+
+function classifyGitCommand(tokens, sessionCwd) {
+  const rest = tokens.slice(1);
+  // Reject global git flags that override config, repo root, or execute helpers
+  for (const tok of rest) {
+    const lower = tok.toLowerCase();
+    if (
+      tok === "-c" ||
+      lower.startsWith("-c=") ||
+      lower === "--config-env" ||
+      lower.startsWith("--config-env=") ||
+      lower === "--exec-path" ||
+      lower.startsWith("--exec-path=") ||
+      lower === "--git-dir" ||
+      lower.startsWith("--git-dir=") ||
+      lower === "--work-tree" ||
+      lower.startsWith("--work-tree=") ||
+      lower === "--output" ||
+      lower.startsWith("--output=") ||
+      lower === "--ext-diff" ||
+      lower === "--textconv"
+    ) {
+      return { risk: "high", isWriteOrMutating: true, category: "git-restricted-flag", reason: `restricted git flag "${tok}"` };
+    }
+  }
+
+  const sub = (rest[0] || "").toLowerCase();
+  if (!GIT_READ_SUBCOMMANDS.has(sub)) {
+    return { risk: "high", isWriteOrMutating: true, category: "git-mutating", reason: `git subcommand "${sub || "(none)"}" is not in read-only allowlist` };
+  }
+
+  const subArgs = rest.slice(1);
+  if (sub === "branch") {
+    for (const arg of subArgs) {
+      if (/^(-[dDmMcC]|--delete|--move|--copy|--set-upstream|--unset-upstream|--edit-description|--force|-f)$/.test(arg)) {
+        return { risk: "high", isWriteOrMutating: true, category: "git-mutating", reason: `mutating git branch flag "${arg}"` };
+      }
+    }
+  }
+
+  // Check pathspec arguments after `--` or any path-like arguments for escapes/sensitive targets
+  const dashDash = subArgs.indexOf("--");
+  const candidatePaths = dashDash >= 0 ? subArgs.slice(dashDash + 1) : subArgs.filter((a) => !a.startsWith("-") && (a.includes("/") || a.includes("\\") || a.startsWith("~") || a.startsWith(".")));
+  const violation = checkCommandPaths(candidatePaths, sessionCwd);
+  if (violation) {
+    return { risk: "high", isWriteOrMutating: false, category: "git-read-restricted", reason: violation.reason };
+  }
+
+  return { risk: "low", isWriteOrMutating: false, category: "shell-read", reason: `read-only git ${sub}` };
+}
+
+function classifyReadCommand(cmd, tokens, sessionCwd) {
+  const args = tokens.slice(1);
+  if (NO_PATH_READ_COMMANDS.has(cmd)) {
+    return { risk: "low", isWriteOrMutating: false, category: "shell-read", reason: `read-only ${cmd}` };
+  }
+
+  // Reject dangerous flags on search/file-read tools
+  for (const arg of args) {
+    const lower = arg.toLowerCase();
+    if (lower === "--pre" || lower.startsWith("--pre=") || lower === "-o" || lower === "--output" || lower.startsWith("--output=")) {
+      return { risk: "high", isWriteOrMutating: true, category: "shell-read-restricted", reason: `restricted flag "${arg}" on ${cmd}` };
+    }
+  }
+
+  // Extract positional (non-flag) arguments, respecting option-value flags
+  const positionals = [];
+  const VALUE_FLAGS = new Set(["-n", "-c", "-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C", "-e", "-f", "--file", "--files-from"]);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("-")) {
+      if (VALUE_FLAGS.has(arg) && i + 1 < args.length) {
+        const val = args[i + 1];
+        if (arg === "-f" || arg === "--file" || arg === "--files-from") {
+          positionals.push(val);
+        }
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+
+  // For rg/grep, first positional is the search pattern unless -e/-f was used; remaining positionals are paths
+  let pathArgs = positionals;
+  if (SEARCH_COMMANDS.has(cmd)) {
+    const hasPatternFlag = args.some((a) => a === "-e" || a === "-f" || a === "--file" || a.startsWith("--regexp="));
+    pathArgs = hasPatternFlag ? positionals : positionals.slice(1);
+  }
+
+  const violation = checkCommandPaths(pathArgs, sessionCwd);
+  if (violation) {
+    return { risk: "high", isWriteOrMutating: false, category: "shell-read-restricted", reason: violation.reason };
+  }
+
+  return { risk: "low", isWriteOrMutating: false, category: "shell-read", reason: `read-only ${cmd} within workspace` };
+}
+
+function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScripts = [] } = {}) {
   const trimmed = String(command || "").trim();
   if (!trimmed) {
     return { risk: "high", isWriteOrMutating: true, category: "shell", reason: "empty shell command" };
@@ -206,33 +399,92 @@ function classifyShellCommand(command, allowedScripts = []) {
     };
   }
 
-  // Block dangerous git flags even on git subcommands
-  if (/^git\s+branch\s+.*(-D|-d|--delete|-m|-M)/i.test(trimmed)) {
-    return { risk: "high", isWriteOrMutating: true, category: "git-mutating", reason: "mutating git branch command" };
+  const tokens = tokenizeShellCommand(trimmed);
+  if (!tokens || tokens.length === 0) {
+    return { risk: "high", isWriteOrMutating: true, category: "shell-parse", reason: "unterminated quote or unparseable command" };
   }
 
-  for (const pattern of READ_ONLY_COMMAND_PATTERNS) {
-    if (pattern.test(trimmed)) {
-      return { risk: "low", isWriteOrMutating: false, category: "shell-read", reason: "read-only inspection command" };
-    }
+  const cmd = tokens[0].toLowerCase();
+
+  if (cmd === "git") {
+    return classifyGitCommand(tokens, sessionCwd);
   }
 
-  const npmRunMatch = trimmed.match(/^(?:npm|pnpm)\s+run\s+([A-Za-z0-9:_-]+)/i);
-  if (npmRunMatch && Array.isArray(allowedScripts) && allowedScripts.length > 0) {
-    if (!allowedScripts.includes(npmRunMatch[1])) {
-      return {
-        risk: "high",
-        isWriteOrMutating: true,
-        category: "shell-script",
-        reason: `script "${npmRunMatch[1]}" is not in allowed workspace scripts`
-      };
-    }
+  if (FILE_READ_COMMANDS.has(cmd) || SEARCH_COMMANDS.has(cmd) || NO_PATH_READ_COMMANDS.has(cmd)) {
+    return classifyReadCommand(cmd, tokens, sessionCwd);
   }
 
-  for (const pattern of SAFE_TEST_BUILD_PATTERNS) {
-    if (pattern.test(trimmed)) {
-      return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: "local build/test command" };
+  // node --test (strictly reject code injection / preload flags)
+  if (cmd === "node" && tokens[1] === "--test") {
+    const rest = tokens.slice(2);
+    for (const arg of rest) {
+      const lower = arg.toLowerCase();
+      if (
+        arg === "-r" ||
+        lower === "--require" ||
+        lower.startsWith("--require=") ||
+        lower === "--import" ||
+        lower.startsWith("--import=") ||
+        lower === "--loader" ||
+        lower.startsWith("--loader=") ||
+        lower === "--experimental-loader" ||
+        lower.startsWith("--experimental-loader=") ||
+        arg === "-e" ||
+        lower === "--eval" ||
+        lower.startsWith("--eval=") ||
+        arg === "-p" ||
+        lower === "--print" ||
+        lower.startsWith("--print=") ||
+        lower.startsWith("--env-file")
+      ) {
+        return { risk: "high", isWriteOrMutating: true, category: "node-restricted-flag", reason: `restricted node flag "${arg}"` };
+      }
+      if (!arg.startsWith("-")) {
+        const check = isPathConfinedToWorkspace(arg, sessionCwd);
+        if (!check.confined || check.sensitive) {
+          return { risk: "high", isWriteOrMutating: true, category: "node-test-path", reason: check.reason };
+        }
+      }
     }
+    return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: "local node --test command" };
+  }
+
+  // npm / pnpm / yarn: strictly `test` or `run <scriptName>`
+  if (cmd === "npm" || cmd === "pnpm" || cmd === "yarn") {
+    const sub = (tokens[1] || "").toLowerCase();
+    if (sub === "test") {
+      return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: `local ${cmd} test` };
+    }
+    if (sub === "run" && tokens[2] && /^[A-Za-z0-9:_-]+$/.test(tokens[2])) {
+      const scriptName = tokens[2];
+      if (Array.isArray(allowedScripts) && allowedScripts.length > 0 && !allowedScripts.includes(scriptName)) {
+        return {
+          risk: "high",
+          isWriteOrMutating: true,
+          category: "shell-script",
+          reason: `script "${scriptName}" is not in allowed workspace scripts`
+        };
+      }
+      return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: `local ${cmd} run ${scriptName}` };
+    }
+    return {
+      risk: "high",
+      isWriteOrMutating: true,
+      category: "shell-pkg-manager",
+      reason: `unapproved ${cmd} subcommand "${sub || "(none)"}"`
+    };
+  }
+
+  if (cmd === "npx") {
+    const tool = (tokens[1] || "").toLowerCase();
+    if (SAFE_NPX_TOOLS.has(tool) && !tokens.slice(2).some((a) => a === "-p" || a === "--package" || a === "-c" || a === "--call")) {
+      return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: `local npx ${tool}` };
+    }
+    return { risk: "high", isWriteOrMutating: true, category: "shell-npx", reason: `unapproved npx invocation` };
+  }
+
+  if (cmd === "pytest" || (cmd === "cargo" && ["test", "check", "clippy", "build"].includes((tokens[1] || "").toLowerCase())) || (cmd === "go" && ["test", "vet", "build"].includes((tokens[1] || "").toLowerCase()))) {
+    return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: `local ${cmd} build/test` };
   }
 
   return {
@@ -281,7 +533,7 @@ export function classifyApprovalRequest(input = {}) {
     if (!command) {
       return { risk: "high", isWriteOrMutating: true, category: "shell-missing-cmd", reason: "shell tool missing command" };
     }
-    return classifyShellCommand(command, input.allowedScripts);
+    return classifyShellCommand(command, { sessionCwd, allowedScripts: input.allowedScripts });
   }
 
   return {
