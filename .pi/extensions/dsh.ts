@@ -253,6 +253,12 @@ export default function dshExtension(pi: ExtensionAPI, deps: DshDeps = {}): void
       stderr: result.stderr,
       aborted: result.killed
     });
+    if (result.code === 2 && !result.killed) {
+      return {
+        content: [{ type: "text", text }],
+        details: { exitStatus: 2, waitingHuman: true }
+      };
+    }
     if (result.code !== 0 || result.killed) {
       throw new Error(text);
     }
@@ -324,6 +330,7 @@ export default function dshExtension(pi: ExtensionAPI, deps: DshDeps = {}): void
         {
           task: params.task,
           session,
+          write: params.write,
           analyze: params.analyze,
           model: params.model,
           provider: params.provider,
@@ -389,6 +396,12 @@ export default function dshExtension(pi: ExtensionAPI, deps: DshDeps = {}): void
         {
           action: params.action,
           jobId: params.jobId,
+          interactionId: params.interactionId,
+          approve: params.approve,
+          reject: params.reject,
+          select: params.select,
+          answer: params.answer,
+          note: params.note,
           wait: params.wait,
           timeoutMs: params.timeoutMs
         },

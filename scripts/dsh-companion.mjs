@@ -421,10 +421,10 @@ async function handleTask(argv) {
       "analyze-model",
       "analyze-provider",
       "analyze-effort",
-      "image",
       "mode",
       "session"
     ],
+    multiValueOptions: ["image"],
     booleanOptions: [
       "json",
       "write",
@@ -465,7 +465,8 @@ async function handleTask(argv) {
     sessionId = candidate.sessionId;
   }
 
-  const images = options.image ? [String(options.image)] : [];
+  const images = Array.isArray(options.image) ? options.image.map(String) : options.image ? [String(options.image)] : [];
+  const dshProfile = options["dsh-profile"] ? String(options["dsh-profile"]).trim() : undefined;
   const write = Boolean(options.write);
 
   if (options.analyze) {
@@ -535,6 +536,7 @@ async function handleTask(argv) {
     model: normalizeModel(options.model),
     provider: normalizeProvider(options.provider),
     effort: normalizeReasoningEffort(options.effort),
+    dshProfile,
     readOnly: !write,
     followup: Boolean(options.followup),
     governanceMode: options.mode || undefined,
@@ -749,13 +751,26 @@ async function handleRespond(argv) {
     body.outcome = "rejected";
   }
   if (options.select || options.custom) {
-    body.answers = [
-      {
-        id: options["question-id"] || "q1",
-        selected: options.select ? [String(options.select)] : [],
-        ...(options.custom ? { custom: String(options.custom) } : {})
+    let questionIds = options["question-id"] ? [String(options["question-id"])] : [];
+    if (questionIds.length === 0) {
+      try {
+        const info = await daemonRequest("GET", `/v1/interactions/${encodeURIComponent(interactionId)}`);
+        const qs = info?.interaction?.questions;
+        if (Array.isArray(qs) && qs.length > 0) {
+          questionIds = qs.map((q) => q.id).filter(Boolean);
+        }
+      } catch {
+        // fall back below
       }
-    ];
+    }
+    if (questionIds.length === 0) {
+      questionIds = ["q1"];
+    }
+    body.answers = questionIds.map((qid) => ({
+      id: qid,
+      selected: options.select ? [String(options.select)] : [],
+      ...(options.custom ? { custom: String(options.custom) } : {})
+    }));
   }
 
   const res = await daemonRequest("POST", `/v1/interactions/${encodeURIComponent(interactionId)}/respond`, body);
@@ -785,7 +800,7 @@ async function handleMode(argv) {
   });
   const cwd = resolveCommandCwd(options);
   const mode = positionals[0] || null;
-  const scope = options.session ? "session" : "workspace";
+  const scope = options.global ? "global" : options.session ? "session" : "workspace";
   const res = await daemonRequest("POST", "/v1/mode", {
     cwd,
     governanceMode: mode,

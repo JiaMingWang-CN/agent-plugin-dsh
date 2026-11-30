@@ -93,11 +93,13 @@ export function renderRouteCatalog(payload) {
     );
   }
   lines.push("", "Select with: task --model <model> [--provider <provider>] [--effort <effort>]");
-  lines.push(
-    "",
-    `Note: the catalog is only readable through a session and ACP has no session delete, so this created ` +
-    `empty session ${payload.discoverySessionId} that stays in your DSH session store.`
-  );
+  if (payload.discoverySessionId) {
+    lines.push(
+      "",
+      `Note: the catalog is only readable through a session and ACP has no session delete, so this created ` +
+      `empty session ${payload.discoverySessionId} that stays in your DSH session store.`
+    );
+  }
   return `${lines.join("\n")}\n`;
 }
 

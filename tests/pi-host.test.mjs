@@ -495,6 +495,41 @@ test("dsh_jobs and dsh_review build their argv", { skip: tsCapable ? false : "th
   assert.deepEqual(calls[1].args.slice(1), ["review", "--adversarial", "--wait", "--cwd", REPO_ROOT, "--", "concurrency"]);
 });
 
+test("C4: pi adapter forwards write/respond params and preserves stdout on exit code 2", { skip: tsCapable ? false : "this Node cannot strip TypeScript types" }, async () => {
+  const stub = makeStubPi();
+  const { spawn, calls } = cannedSpawn([
+    { code: 2, stdout: "DSH job j1 is waiting for human confirmation:\n- [apr_99] Approval required" },
+    { code: 0, stdout: "Responded to apr_99" }
+  ]);
+  adapter.default(stub.api, { spawn });
+  const ctx = { cwd: "/ws", hasUI: false, ui: {} };
+
+  const taskTool = stub.tools.find((entry) => entry.name === "dsh_task");
+  const waitingRes = await taskTool.execute("t1", { task: "edit file", session: "new", write: true }, undefined, undefined, ctx);
+  assert.ok(calls[0].args.includes("--write"), "dsh_task adapter must forward write: true as --write");
+  assert.match(waitingRes.content[0].text, /apr_99/, "exit code 2 must preserve waiting_human stdout");
+  assert.equal(waitingRes.details.exitStatus, 2);
+
+  const jobsTool = stub.tools.find((entry) => entry.name === "dsh_jobs");
+  await jobsTool.execute(
+    "j1",
+    { action: "respond", interactionId: "apr_99", approve: true, note: "allow once", wait: true },
+    undefined,
+    undefined,
+    ctx
+  );
+  assert.deepEqual(calls[1].args.slice(1), [
+    "respond",
+    "apr_99",
+    "--approve",
+    "--note",
+    "allow once",
+    "--wait",
+    "--cwd",
+    "/ws"
+  ]);
+});
+
 // ---------------------------------------------------------------------------
 // 4. the review gate through the real hook and the fake ACP runtime
 // ---------------------------------------------------------------------------

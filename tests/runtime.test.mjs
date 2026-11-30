@@ -282,4 +282,41 @@ test("mode, habits, models, daemon, and transfer subcommands work end-to-end", (
   });
   assert.equal(transferred.status, 0, transferred.stderr);
   assert.equal(JSON.parse(transferred.stdout).finalResponse, "HANDOFF-OK");
+
+  // M5: text `models` output never prints "undefined"
+  const modelsText = sandbox.run(["models"]);
+  assert.equal(modelsText.status, 0, modelsText.stderr);
+  assert.doesNotMatch(modelsText.stdout, /undefined/);
+
+  // M4: mode --global sets global default and applies to fresh workspace
+  const globalMode = sandbox.run(["mode", "delegated", "--global", "--json"]);
+  assert.equal(globalMode.status, 0, globalMode.stderr);
+  assert.equal(JSON.parse(globalMode.stdout).scope, "global");
+  const otherWs = makeTempDir("global-mode-ws-");
+  const otherMode = sandbox.run(["mode", "--cwd", otherWs, "--json"]);
+  assert.equal(otherMode.status, 0, otherMode.stderr);
+  assert.equal(JSON.parse(otherMode.stdout).governanceMode, "delegated");
+
+  // Minor #5: multiple --image flags are all forwarded
+  const pngA = path.join(sandbox.workspace, "a.png");
+  const pngB = path.join(sandbox.workspace, "b.png");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  fs.writeFileSync(pngA, pngBytes);
+  fs.writeFileSync(pngB, pngBytes);
+  const multiImg = sandbox.run(["task", "--wait", "--image", pngA, "--image", pngB, "--json", "compare two"]);
+  assert.equal(multiImg.status, 0, multiImg.stderr);
+  assert.match(JSON.parse(multiImg.stdout).finalResponse, /\[images:2\]/);
+
+  // M4: respond resolves non-"q1" question id dynamically
+  const customQ = JSON.stringify([
+    { id: "plan_confirm_42", question: "Approve custom plan?", intent: { kind: "plan-review", approve: "Approve" } }
+  ]);
+  const waitQ = sandbox.run(["task", "--write", "--mode", "supervised", "--wait", "--json", "ask custom id"], {
+    env: { FAKE_SDK_ASK_QUESTION: customQ }
+  });
+  assert.equal(waitQ.status, WAITING_HUMAN_EXIT_STATUS, waitQ.stderr);
+  const qIid = JSON.parse(waitQ.stdout).pendingInteractions[0].interactionId;
+  const ansQ = sandbox.run(["respond", qIid, "--custom", "Approved!", "--wait", "--json"]);
+  assert.equal(ansQ.status, 0, ansQ.stderr);
+  assert.match(JSON.parse(ansQ.stdout).finalResponse, /plan_confirm_42/);
 });

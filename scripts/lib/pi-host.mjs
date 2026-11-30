@@ -260,6 +260,9 @@ export function formatToolResult({ code, stdout, stderr, aborted } = {}) {
       err
     ].filter(Boolean).join("\n").trim());
   }
+  if (code === 2) {
+    return truncate(out.trim() || "The DSH task paused in waiting_human (exit code 2).");
+  }
   if (code !== 0) {
     return truncate([
       "The DSH command exited with code " + code + ".",
