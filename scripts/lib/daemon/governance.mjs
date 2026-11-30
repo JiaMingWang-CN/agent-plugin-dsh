@@ -70,6 +70,7 @@ const SHELL_TOOLS = new Set([
 ]);
 
 const COMPOUND_SHELL_RE = /[;&|`<>]|\$\(|\r|\n/;
+const ENV_VAR_EXPANSION_RE = /\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|%[A-Za-z_][A-Za-z0-9_]*%|\$env:[A-Za-z_]/i;
 const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "branch", "rev-parse", "ls-files"]);
 const FILE_READ_COMMANDS = new Set(["cat", "head", "tail", "wc", "ls", "dir"]);
 const SEARCH_COMMANDS = new Set(["rg", "ripgrep", "grep"]);
@@ -286,7 +287,7 @@ function checkCommandPaths(paths, sessionCwd) {
 
 function classifyGitCommand(tokens, sessionCwd) {
   const rest = tokens.slice(1);
-  // Reject global git flags that override config, repo root, or execute helpers
+  // Reject global/subcommand git flags that override config, repo root, diff arbitrary files, or execute helpers
   for (const tok of rest) {
     const lower = tok.toLowerCase();
     if (
@@ -303,7 +304,8 @@ function classifyGitCommand(tokens, sessionCwd) {
       lower === "--output" ||
       lower.startsWith("--output=") ||
       lower === "--ext-diff" ||
-      lower === "--textconv"
+      lower === "--textconv" ||
+      lower === "--no-index"
     ) {
       return { risk: "high", isWriteOrMutating: true, category: "git-restricted-flag", reason: `restricted git flag "${tok}"` };
     }
@@ -323,9 +325,34 @@ function classifyGitCommand(tokens, sessionCwd) {
     }
   }
 
-  // Check pathspec arguments after `--` or any path-like arguments for escapes/sensitive targets
+  // Validate pathspecs, <rev>:<path> object specs, and bare sensitive filenames
   const dashDash = subArgs.indexOf("--");
-  const candidatePaths = dashDash >= 0 ? subArgs.slice(dashDash + 1) : subArgs.filter((a) => !a.startsWith("-") && (a.includes("/") || a.includes("\\") || a.startsWith("~") || a.startsWith(".")));
+  const candidatePaths = [];
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const arg = subArgs[i];
+    if (arg === "--") {
+      candidatePaths.push(...subArgs.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("-")) {
+      continue;
+    }
+    const colonIdx = arg.indexOf(":");
+    if (colonIdx >= 0 && !/^[A-Za-z]:[\\/]/.test(arg)) {
+      const revPath = arg.slice(colonIdx + 1);
+      if (revPath) {
+        candidatePaths.push(revPath);
+      }
+      continue;
+    }
+    if (arg.includes("/") || arg.includes("\\") || arg.startsWith("~") || arg.startsWith(".") || isSensitivePath(arg)) {
+      candidatePaths.push(arg);
+    }
+  }
+  if (dashDash >= 0 && candidatePaths.length === 0) {
+    candidatePaths.push(...subArgs.slice(dashDash + 1));
+  }
+
   const violation = checkCommandPaths(candidatePaths, sessionCwd);
   if (violation) {
     return { risk: "high", isWriteOrMutating: false, category: "git-read-restricted", reason: violation.reason };
@@ -348,9 +375,12 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
     }
   }
 
-  // Extract positional (non-flag) arguments, respecting option-value flags
+  // Extract positional (non-flag) arguments and file-valued flags (including attached -f<path> and --file=<path>)
   const positionals = [];
-  const VALUE_FLAGS = new Set(["-n", "-c", "-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C", "-e", "-f", "--file", "--files-from"]);
+  const fileFlagPaths = [];
+  let hasPatternFlag = false;
+  const VALUE_FLAGS = new Set(["-n", "-c", "-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C", "-e", "--regexp", "-f", "--file", "--files-from"]);
+
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--") {
@@ -358,11 +388,37 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
       break;
     }
     if (arg.startsWith("-")) {
-      if (VALUE_FLAGS.has(arg) && i + 1 < args.length) {
-        const val = args[i + 1];
-        if (arg === "-f" || arg === "--file" || arg === "--files-from") {
-          positionals.push(val);
+      const lower = arg.toLowerCase();
+      if (arg === "-e" || arg.startsWith("-e") || lower === "--regexp" || lower.startsWith("--regexp=")) {
+        hasPatternFlag = true;
+        if ((arg === "-e" || lower === "--regexp") && i + 1 < args.length) {
+          i += 1;
         }
+        continue;
+      }
+      if (arg === "-f" || lower === "--file" || lower === "--files-from") {
+        hasPatternFlag = true;
+        if (i + 1 < args.length) {
+          fileFlagPaths.push(args[i + 1]);
+          i += 1;
+        }
+        continue;
+      }
+      if (lower.startsWith("--file=")) {
+        hasPatternFlag = true;
+        fileFlagPaths.push(arg.slice("--file=".length));
+        continue;
+      }
+      if (lower.startsWith("--files-from=")) {
+        fileFlagPaths.push(arg.slice("--files-from=".length));
+        continue;
+      }
+      if (arg.startsWith("-f") && arg.length > 2) {
+        hasPatternFlag = true;
+        fileFlagPaths.push(arg.slice(2));
+        continue;
+      }
+      if (VALUE_FLAGS.has(arg) && i + 1 < args.length) {
         i += 1;
       }
       continue;
@@ -370,11 +426,12 @@ function classifyReadCommand(cmd, tokens, sessionCwd) {
     positionals.push(arg);
   }
 
-  // For rg/grep, first positional is the search pattern unless -e/-f was used; remaining positionals are paths
-  let pathArgs = positionals;
+  // For rg/grep, first positional is the search pattern unless a pattern flag (-e/-f/--regexp/--file) was used
+  let pathArgs = [...fileFlagPaths];
   if (SEARCH_COMMANDS.has(cmd)) {
-    const hasPatternFlag = args.some((a) => a === "-e" || a === "-f" || a === "--file" || a.startsWith("--regexp="));
-    pathArgs = hasPatternFlag ? positionals : positionals.slice(1);
+    pathArgs.push(...(hasPatternFlag ? positionals : positionals.slice(1)));
+  } else {
+    pathArgs.push(...positionals);
   }
 
   const violation = checkCommandPaths(pathArgs, sessionCwd);
@@ -396,6 +453,14 @@ function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScri
       isWriteOrMutating: true,
       category: "shell-compound",
       reason: "compound shell operator, pipe, subshell, or redirection detected"
+    };
+  }
+  if (ENV_VAR_EXPANSION_RE.test(trimmed)) {
+    return {
+      risk: "high",
+      isWriteOrMutating: true,
+      category: "shell-env-expansion",
+      reason: "shell environment variable expansion detected"
     };
   }
 
@@ -449,8 +514,22 @@ function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScri
     return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: "local node --test command" };
   }
 
-  // npm / pnpm / yarn: strictly `test` or `run <scriptName>`
+  // npm / pnpm / yarn: strictly `test` or `run <scriptName>`, rejecting directory-override flags
   if (cmd === "npm" || cmd === "pnpm" || cmd === "yarn") {
+    for (const tok of tokens.slice(1)) {
+      const lower = tok.toLowerCase();
+      if (
+        lower === "--prefix" ||
+        lower.startsWith("--prefix=") ||
+        tok === "-C" ||
+        lower === "--dir" ||
+        lower.startsWith("--dir=") ||
+        lower === "--cwd" ||
+        lower.startsWith("--cwd=")
+      ) {
+        return { risk: "high", isWriteOrMutating: true, category: "shell-pkg-dir-override", reason: `restricted directory flag "${tok}"` };
+      }
+    }
     const sub = (tokens[1] || "").toLowerCase();
     if (sub === "test") {
       return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: `local ${cmd} test` };
@@ -483,7 +562,39 @@ function classifyShellCommand(command, { sessionCwd = process.cwd(), allowedScri
     return { risk: "high", isWriteOrMutating: true, category: "shell-npx", reason: `unapproved npx invocation` };
   }
 
-  if (cmd === "pytest" || (cmd === "cargo" && ["test", "check", "clippy", "build"].includes((tokens[1] || "").toLowerCase())) || (cmd === "go" && ["test", "vet", "build"].includes((tokens[1] || "").toLowerCase()))) {
+  if (cmd === "pytest") {
+    for (const arg of tokens.slice(1)) {
+      const lower = arg.toLowerCase();
+      if (lower === "--rootdir" || lower.startsWith("--rootdir=") || lower === "-c" || lower.startsWith("--confcutdir")) {
+        return { risk: "high", isWriteOrMutating: true, category: "pytest-restricted-flag", reason: `restricted pytest flag "${arg}"` };
+      }
+      if (!arg.startsWith("-")) {
+        const targetPath = arg.split("::")[0];
+        const check = isPathConfinedToWorkspace(targetPath, sessionCwd);
+        if (!check.confined || check.sensitive) {
+          return { risk: "high", isWriteOrMutating: true, category: "pytest-path", reason: check.reason };
+        }
+      }
+    }
+    return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: "local pytest build/test" };
+  }
+
+  if (
+    (cmd === "cargo" && ["test", "check", "clippy", "build"].includes((tokens[1] || "").toLowerCase())) ||
+    (cmd === "go" && ["test", "vet", "build"].includes((tokens[1] || "").toLowerCase()))
+  ) {
+    for (const arg of tokens.slice(2)) {
+      const lower = arg.toLowerCase();
+      if (lower === "--manifest-path" || lower.startsWith("--manifest-path=") || arg === "-C") {
+        return { risk: "high", isWriteOrMutating: true, category: `${cmd}-restricted-flag`, reason: `restricted ${cmd} flag "${arg}"` };
+      }
+      if (!arg.startsWith("-") && (arg.includes("/") || arg.includes("\\") || arg.startsWith("."))) {
+        const check = isPathConfinedToWorkspace(arg, sessionCwd);
+        if (!check.confined || check.sensitive) {
+          return { risk: "high", isWriteOrMutating: true, category: `${cmd}-path`, reason: check.reason };
+        }
+      }
+    }
     return { risk: "low", isWriteOrMutating: true, category: "shell-build-test", reason: `local ${cmd} build/test` };
   }
 

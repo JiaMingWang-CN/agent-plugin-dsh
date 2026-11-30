@@ -116,7 +116,22 @@ describe("governance: read-only gate, risk classifier & routing", () => {
       "yarn dlx foo",
       "node --test -r ./evil.cjs",
       "node --test --import ./evil.mjs",
-      "node --test -e \"process.exit(0)\""
+      "node --test -e \"process.exit(0)\"",
+      // C1 follow-up bypass vectors: attached flags, env-var expansion, git rev:path/--no-index, out-of-workspace test runners
+      "rg -eSECRET ~/.ssh/id_rsa",
+      "grep -eSECRET .env",
+      "grep --file=.env README.md",
+      "rg -f.env README.md",
+      "cat $HOME/.config/gh/hosts.yml",
+      "cat ${HOME}/Documents/plan.txt",
+      "cat %USERPROFILE%\\Desktop\\notes.txt",
+      "git show HEAD:.env",
+      "git diff --no-index id_rsa README.md",
+      "npm test --prefix /tmp/evil",
+      "npm run test --prefix=/tmp/evil",
+      "yarn test --cwd /tmp/evil",
+      "pnpm -C /tmp/evil test",
+      "pytest ../outside_test.py"
     ]) {
       const res = classifyApprovalRequest({
         toolName: "run_command",
