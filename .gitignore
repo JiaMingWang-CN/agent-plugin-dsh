@@ -14,3 +14,6 @@ PLAN.md
 # Python 字节码缓存
 __pycache__/
 *.py[cod]
+
+# 本地技能目录（dumb-coding skill 拷贝），保留本地不纳入版本管理
+.agents/skills/
