@@ -319,4 +319,19 @@ test("mode, habits, models, daemon, and transfer subcommands work end-to-end", (
   const ansQ = sandbox.run(["respond", qIid, "--custom", "Approved!", "--wait", "--json"]);
   assert.equal(ansQ.status, 0, ansQ.stderr);
   assert.match(JSON.parse(ansQ.stdout).finalResponse, /plan_confirm_42/);
+
+  // Minor #5: --dsh-profile is forwarded on task --analyze and review
+  initGitRepo(sandbox.workspace);
+  writeFile(sandbox.workspace, "tracked.txt", "profile test\n");
+  const analyzedProf = sandbox.run(["task", "--analyze", "--dsh-profile", "custom-sdk", "--wait", "--json", "check profile"]);
+  assert.equal(analyzedProf.status, 0, analyzedProf.stderr);
+  const analyzedJobId = JSON.parse(analyzedProf.stdout).jobId;
+  const analyzedJob = JSON.parse(sandbox.run(["status", analyzedJobId, "--json"]).stdout).job;
+  assert.equal(analyzedJob.dshProfile, "custom-sdk");
+
+  const reviewProf = sandbox.run(["review", "--dsh-profile", "custom-sdk", "--wait", "--json"]);
+  assert.equal(reviewProf.status, 0, reviewProf.stderr);
+  const reviewJobId = JSON.parse(reviewProf.stdout).jobId;
+  const reviewJob = JSON.parse(sandbox.run(["status", reviewJobId, "--json"]).stdout).job;
+  assert.equal(reviewJob.dshProfile, "custom-sdk");
 });

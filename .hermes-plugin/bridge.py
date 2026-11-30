@@ -54,10 +54,33 @@ class DaemonEventBridge:
             return None
         return None
 
+    def _is_daemon_alive(self, info: Dict[str, Any]) -> bool:
+        try:
+            host = info.get("host", "127.0.0.1")
+            port = info["port"]
+            token = info["token"]
+            req = urllib.request.Request(
+                f"http://{host}:{port}/v1/health",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return bool(data.get("ok"))
+        except Exception:
+            return False
+
     def _ensure_daemon_running(self) -> Optional[Dict[str, Any]]:
         info = self._read_daemon_info()
-        if info:
+        if info and self._is_daemon_alive(info):
             return info
+        if info:
+            # Clean stale daemon.json before respawning
+            daemon_json = self.data_root / "daemon" / "daemon.json"
+            try:
+                daemon_json.unlink(missing_ok=True)
+            except Exception:
+                pass
         companion = Path(__file__).resolve().parent.parent / "scripts" / "dsh-companion.mjs"
         if companion.exists():
             env = dict(os.environ)
@@ -384,6 +407,12 @@ class DaemonEventBridge:
             snap = self._request_json("GET", f"/v1/jobs?cwd={q}", auto_start=True)
             running = len(snap.get("running") or [])
             mode = (snap.get("config") or {}).get("governanceMode", "supervised")
+            try:
+                mode_info = self._request_json("POST", "/v1/mode", {"cwd": target_cwd}, auto_start=True)
+                if mode_info.get("governanceMode"):
+                    mode = mode_info["governanceMode"]
+            except Exception:
+                pass
             return f"DSH status: mode={mode}, active_jobs={running}"
 
         cmd = tokens[0].lower()

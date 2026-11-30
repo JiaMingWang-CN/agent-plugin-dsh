@@ -5,6 +5,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import { startDaemonServer } from "../scripts/lib/daemon/server.mjs";
+import { stopDaemonIfRunning } from "../scripts/lib/daemon/client.mjs";
 import { upsertHabitRule } from "../scripts/lib/habits/store.mjs";
 import { setHermesBinding } from "../scripts/lib/state.mjs";
 import { cleanup, makeTempDir, repoRoot } from "./helpers.mjs";
@@ -252,6 +253,13 @@ job4 = daemon_get(f"/v1/jobs/{res4['jobId']}?cwd={ws}&wait=1&timeoutMs=5000")
 assert job4["job"]["status"] == "completed", f"expected completed after /dsh answer, got {job4}"
 assert "custom_q_77" in job4["job"]["result"]["finalResponse"]
 
+# M4 tail: /dsh status must reflect effective global governance mode on a fresh workspace
+fresh_ws = os.path.join(os.path.dirname(ws), "fresh-global-mode-ws")
+os.makedirs(fresh_ws, exist_ok=True)
+bridge.handle_dsh_command("mode delegated --global", cwd=ws)
+status_out = bridge.handle_dsh_command("status", cwd=fresh_ws)
+assert "mode=delegated" in status_out, f"expected global mode=delegated in /dsh status, got: {status_out}"
+
 bridge.stop()
 print("HERMES_BRIDGE_OK")
 `;
@@ -275,6 +283,62 @@ print("HERMES_BRIDGE_OK")
       assert.match(pyRes.stdout, /HERMES_BRIDGE_OK/);
     } finally {
       await server.close();
+    }
+  });
+
+  it("M2: /dsh probes stale daemon.json, cleans it up, and auto-starts a fresh daemon", async () => {
+    const staleDataRoot = makeTempDir("dsh-hermes-stale-data-");
+    const ws = makeTempDir("dsh-hermes-stale-ws-");
+    tempDirs.push(staleDataRoot, ws);
+
+    const daemonDir = path.join(staleDataRoot, "daemon");
+    fs.mkdirSync(daemonDir, { recursive: true });
+    // Write a stale daemon.json pointing at an unreachable port
+    fs.writeFileSync(
+      path.join(daemonDir, "daemon.json"),
+      JSON.stringify({ pid: 999999, host: "127.0.0.1", port: 1, token: "dead-token", version: "0.4.0" }),
+      "utf8"
+    );
+
+    const env = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      DSH_COMPANION_DATA: staleDataRoot,
+      DSH_CODEX_DSH_BIN: fakeSdkBin
+    };
+
+    const pyScript = `
+import importlib.util, os, sys
+repo_root, ws, data_root = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("dsh_hermes_bridge", os.path.join(repo_root, ".hermes-plugin", "bridge.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+bridge = mod.DaemonEventBridge(None, data_root=data_root, default_cwd=ws)
+out = bridge.handle_dsh_command("status", cwd=ws)
+assert out.startswith("DSH status:"), f"unexpected /dsh status output: {out}"
+print("STALE_RECOVERED_OK")
+`;
+
+    try {
+      const pyRes = await new Promise((resolve, reject) => {
+        const child = spawn(
+          pythonInfo.cmd,
+          [...pythonInfo.prefixArgs, "-c", pyScript, repoRoot, ws, staleDataRoot],
+          { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.stderr.on("data", (d) => { stderr += d; });
+        child.once("error", reject);
+        child.once("exit", (status) => resolve({ status, stdout, stderr }));
+      });
+      assert.equal(pyRes.status, 0, `Stale daemon recovery failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
+      assert.match(pyRes.stdout, /STALE_RECOVERED_OK/);
+    } finally {
+      await stopDaemonIfRunning({ env }).catch(() => {});
     }
   });
 });
