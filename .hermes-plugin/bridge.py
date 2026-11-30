@@ -54,14 +54,36 @@ class DaemonEventBridge:
             return None
         return None
 
+    def _ensure_daemon_running(self) -> Optional[Dict[str, Any]]:
+        info = self._read_daemon_info()
+        if info:
+            return info
+        companion = Path(__file__).resolve().parent.parent / "scripts" / "dsh-companion.mjs"
+        if companion.exists():
+            env = dict(os.environ)
+            env["DSH_COMPANION_DATA"] = str(self.data_root)
+            try:
+                subprocess.run(
+                    ["node", str(companion), "daemon", "start"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                pass
+        return self._read_daemon_info()
+
     def _request_json(
         self,
         method: str,
         route: str,
         payload: Optional[Dict[str, Any]] = None,
         timeout: float = 15.0,
+        auto_start: bool = False,
     ) -> Dict[str, Any]:
-        info = self._read_daemon_info()
+        info = self._ensure_daemon_running() if auto_start else self._read_daemon_info()
         if not info:
             raise RuntimeError("dsh-daemon is not running.")
         host = info.get("host", "127.0.0.1")
@@ -191,11 +213,14 @@ class DaemonEventBridge:
 
         llm = getattr(self.ctx, "llm", None)
         if llm is None or not hasattr(llm, "complete_structured"):
+            self._degrade_to_human(interaction_id, "ctx.llm.complete_structured unavailable")
             return
 
         try:
             if kind == "approval":
                 res = llm.complete_structured(system_prompt, user_prompt)
+                if not isinstance(res, dict):
+                    raise ValueError("LLM returned non-object response")
                 decision = res.get("decision", "rejected")
                 if decision not in ("allowed-once", "rejected", "cancelled"):
                     decision = "rejected"
@@ -212,6 +237,8 @@ class DaemonEventBridge:
                 )
             else:
                 res = llm.complete_structured(system_prompt, user_prompt)
+                if not isinstance(res, dict):
+                    raise ValueError("LLM returned non-object response")
                 answers = res.get("answers", [])
                 rationale = str(res.get("rationale", "Answered by Hermes"))
                 self._request_json(
@@ -224,6 +251,16 @@ class DaemonEventBridge:
                         "resolvedBy": "hermes",
                     },
                 )
+        except Exception as exc:
+            self._degrade_to_human(interaction_id, f"Hermes LLM failed: {exc}")
+
+    def _degrade_to_human(self, interaction_id: str, reason: str) -> None:
+        try:
+            self._request_json(
+                "POST",
+                f"/v1/interactions/{urllib.parse.quote(str(interaction_id), safe='')}/degrade",
+                {"reason": reason},
+            )
         except Exception:
             pass
 
@@ -336,6 +373,7 @@ class DaemonEventBridge:
                         "platform": platform,
                         "chatId": chat_id,
                     },
+                    auto_start=True,
                 )
             except Exception:
                 pass
@@ -343,7 +381,7 @@ class DaemonEventBridge:
         tokens = args_text.strip().split()
         if not tokens or tokens[0] == "status":
             q = urllib.parse.quote(target_cwd, safe="")
-            snap = self._request_json("GET", f"/v1/jobs?cwd={q}")
+            snap = self._request_json("GET", f"/v1/jobs?cwd={q}", auto_start=True)
             running = len(snap.get("running") or [])
             mode = (snap.get("config") or {}).get("governanceMode", "supervised")
             return f"DSH status: mode={mode}, active_jobs={running}"
@@ -351,8 +389,14 @@ class DaemonEventBridge:
         cmd = tokens[0].lower()
         if cmd == "mode" and len(tokens) >= 2:
             mode = tokens[1].lower()
-            res = self._request_json("POST", "/v1/mode", {"cwd": target_cwd, "governanceMode": mode, "scope": "workspace"})
-            return f"DSH governance mode set to {res.get('governanceMode', mode)}."
+            scope = "global" if "--global" in tokens[2:] else "workspace"
+            res = self._request_json(
+                "POST",
+                "/v1/mode",
+                {"cwd": target_cwd, "governanceMode": mode, "scope": scope},
+                auto_start=True,
+            )
+            return f"DSH governance mode ({scope}) set to {res.get('governanceMode', mode)}."
 
         if cmd in ("approve", "reject") and len(tokens) >= 2:
             iid = tokens[1]
@@ -362,32 +406,52 @@ class DaemonEventBridge:
                 "POST",
                 f"/v1/interactions/{urllib.parse.quote(iid, safe='')}/respond",
                 {"cwd": target_cwd, "outcome": outcome, "rationale": rationale, "resolvedBy": "human"},
+                auto_start=True,
             )
             return f"DSH interaction {iid} {cmd}d."
 
         if cmd == "answer" and len(tokens) >= 3:
             iid = tokens[1]
             answer_text = " ".join(tokens[2:]).strip()
+            question_ids = []
+            try:
+                info = self._request_json(
+                    "GET",
+                    f"/v1/interactions/{urllib.parse.quote(iid, safe='')}",
+                    auto_start=True,
+                )
+                qs = (info.get("interaction") or {}).get("questions") or []
+                question_ids = [q["id"] for q in qs if isinstance(q, dict) and q.get("id")]
+            except Exception:
+                question_ids = []
+            if not question_ids:
+                question_ids = ["q1"]
             self._request_json(
                 "POST",
                 f"/v1/interactions/{urllib.parse.quote(iid, safe='')}/respond",
                 {
                     "cwd": target_cwd,
-                    "answers": [{"id": "q1", "selected": [], "custom": answer_text}],
+                    "answers": [{"id": qid, "selected": [], "custom": answer_text} for qid in question_ids],
                     "rationale": answer_text,
                     "resolvedBy": "human",
                 },
+                auto_start=True,
             )
             return f"DSH interaction {iid} answered."
 
         if cmd == "habits":
             q = urllib.parse.quote(target_cwd, safe="")
-            snap = self._request_json("GET", f"/v1/habits?cwd={q}")
+            snap = self._request_json("GET", f"/v1/habits?cwd={q}", auto_start=True)
             return str(snap.get("promptDigest") or "(no habits recorded)")
 
         if cmd == "cancel" and len(tokens) >= 2:
             job_id = tokens[1]
-            res = self._request_json("POST", f"/v1/jobs/{urllib.parse.quote(job_id, safe='')}/cancel", {"cwd": target_cwd})
+            res = self._request_json(
+                "POST",
+                f"/v1/jobs/{urllib.parse.quote(job_id, safe='')}/cancel",
+                {"cwd": target_cwd},
+                auto_start=True,
+            )
             return f"DSH job {job_id} status: {res.get('status', 'cancelled')}."
 
-        return "Usage: /dsh <status|mode supervised|delegated|approve <id> [note]|reject <id> [note]|answer <id> <text>|habits|cancel <job-id>>"
+        return "Usage: /dsh <status|mode supervised|delegated [--global]|approve <id> [note]|reject <id> [note]|answer <id> <text>|habits|cancel <job-id>>"

@@ -127,7 +127,7 @@ In Codex, ask for the DSH job status directly. Claude Code provides `/dsh:status
 node scripts/dsh-companion.mjs task --resume "continue with the remaining issues"
 ```
 
-`--resume` restores the real context through ACP `session/resume`. It fails when no resumable session exists instead of reconstructing history from a summary.
+`--resume` restores the real context through SDK `session/resume`. It fails when no resumable session exists instead of reconstructing history from a summary.
 
 ### 5. Request an independent review
 
@@ -265,13 +265,13 @@ node scripts/dsh-companion.mjs models --json
 Keep these constraints in mind:
 
 - A cancelled job may not flush its session log and cannot be resumed.
-- Review-only behavior is a prompt contract by default; filesystem enforcement comes from the DSH sandbox.
+- Reviews enable the daemon's read-only hard gate by default (rejecting mutating approvals at the protocol layer); OS-level filesystem enforcement still comes from the DSH sandbox (`DSH_PERMISSION_MODE`).
 - `transfer` is a bounded transcript handoff, not a native session import, and does not accept `.jsonl.zst`.
-- ACP maps `completed`, `aborted`, and `blocked` to `end_turn`, so the plugin cannot distinguish them further.
-- `models` and the review gate leave DSH sessions behind because ACP cannot delete sessions.
+- `dsh --profile sdk` distinguishes `completed`, `aborted`, and `blocked` (CLI `--json` emits both `stopReason` and exact `sdkStopReason`, exiting non-zero for non-completed turns).
+- `models` reads configured SDK routes without creating an empty session; the Stop review gate runs ephemerally and never replaces a user's resumable task.
 - pi exposes no slash commands of its own: use the `dsh_*` tools, or the `/skill:dsh-*` commands pi generates.
 - Session handoff (`transfer`) is not implemented for pi sessions; `transfer` accepts only Codex and Claude Code JSONL.
-- A DSH task aborted from pi: on Windows, terminating the plugin process also terminates the undetached ACP child; on POSIX the deliberately detached DSH runtime may survive, so stop it with `dsh_jobs` (`cancel`).
+- A DSH task aborted from pi can be stopped cleanly via `dsh_jobs` (`cancel`), terminating only that session's isolated `dsh --profile sdk` process tree.
 - pi project-local extensions and skills require project trust: `pi list` shows the installed sources, and `/reload` reloads extensions and skills inside a session.
 
 ## Development
@@ -281,7 +281,7 @@ npm test
 npm run setup
 ```
 
-When changing the version, update `package.json`, both `plugin.json` files, and the Claude marketplace plugin version. Tests enforce that they stay in sync.
+When changing the version, update all five locations: `package.json`, both `plugin.json` files, the Claude marketplace plugin version, and `.hermes-plugin/plugin.yaml`. Tests enforce that they stay in sync.
 
 ## License
 

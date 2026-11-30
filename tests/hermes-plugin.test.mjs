@@ -39,17 +39,22 @@ describe("hermes-plugin gateway bridge & /dsh commands", { skip: !pythonInfo ? "
 
     const env = {
       ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
       DSH_COMPANION_DATA: dataRoot,
       DSH_CODEX_DSH_BIN: fakeSdkBin,
       FAKE_SDK_SESSION_STORE: path.join(ws, ".sessions.json")
     };
 
-    upsertHabitRule(ws, {
-      scope: "workspace",
-      text: "Always prefer zero runtime npm dependencies and fast test runs",
-      pinned: true
-    }, { env });
-    setHermesBinding(ws, { sessionKey: "tg:chat-42", platform: "telegram", chatId: "42" });
+    upsertHabitRule(
+      ws,
+      {
+        scope: "workspace",
+        text: "Always prefer zero runtime npm dependencies and fast test runs",
+        pinned: true
+      },
+      { env }
+    );
+    setHermesBinding(ws, { sessionKey: "tg:chat-42", platform: "telegram", chatId: "42" }, env);
 
     const server = await startDaemonServer({ dataRoot, env });
     const daemonDir = path.join(dataRoot, "daemon");
@@ -212,9 +217,40 @@ assert "approved" in cmd_reply.lower() or iid in cmd_reply
 job3 = daemon_get(f"/v1/jobs/{res3['jobId']}?cwd={ws}&wait=1&timeoutMs=5000")
 assert job3["job"]["status"] == "completed", f"expected completed after /dsh approve, got {job3}"
 
-# Verify rationale persisted in habits
-habits = daemon_get(f"/v1/habits?cwd={ws}")
+# Verify rationale persisted in habits AND LLM-extracted rule landed in workspace rules
+deadline = time.time() + 5
+extracted_landed = False
+while time.time() < deadline:
+    habits = daemon_get(f"/v1/habits?cwd={ws}")
+    if any("Allow snapshot test updates" in r.get("text", "") for r in habits["workspace"].get("rules", [])):
+        extracted_landed = True
+        break
+    time.sleep(0.05)
 assert any(d.get("rationale") == "允许测试快照更新" for d in habits["workspace"]["decisions"])
+assert extracted_landed, f"expected extracted habit rule to persist, got {habits['workspace'].get('rules')}"
+
+# 3. M2: LLM failure during delegated_hermes must degrade to waiting_human instead of hanging forever
+def failing_llm(system_prompt, user_prompt, schema=None):
+    raise RuntimeError("simulated LLM outage")
+
+ctx.llm.complete_structured = failing_llm
+daemon_post("/v1/mode", {"cwd": ws, "governanceMode": "delegated", "scope": "workspace"})
+custom_q = json.dumps([{"id": "custom_q_77", "question": "Proceed with migration?", "intent": {"kind": "plan-review"}}])
+res4 = daemon_post("/v1/runs", {
+    "cwd": ws,
+    "prompt": "degrade on llm failure",
+    "readOnly": False,
+    "wait": True,
+    "env": {"FAKE_SDK_ASK_QUESTION": custom_q, "FAKE_SDK_REPLY": "DEGRADED-ANSWERED"}
+})
+assert res4["status"] == "waiting_human", f"LLM failure must degrade to waiting_human, got {res4}"
+iid4 = res4["pendingInteractions"][0]["interactionId"]
+
+# M4: /dsh answer must resolve non-"q1" question id dynamically
+bridge.handle_dsh_command(f"answer {iid4} ProceedNow", session_key="tg:chat-42", platform="telegram", cwd=ws)
+job4 = daemon_get(f"/v1/jobs/{res4['jobId']}?cwd={ws}&wait=1&timeoutMs=5000")
+assert job4["job"]["status"] == "completed", f"expected completed after /dsh answer, got {job4}"
+assert "custom_q_77" in job4["job"]["result"]["finalResponse"]
 
 bridge.stop()
 print("HERMES_BRIDGE_OK")

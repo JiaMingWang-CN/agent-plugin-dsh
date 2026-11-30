@@ -10,3 +10,7 @@ preferences/
 
 # 规划文档，不提交
 PLAN.md
+
+# Python 字节码缓存
+__pycache__/
+*.py[cod]

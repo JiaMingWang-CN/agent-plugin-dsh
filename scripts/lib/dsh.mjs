@@ -1,14 +1,10 @@
 /**
- * The only DSH-specific module: launching 'dsh', speaking the ACP v1 JSON-RPC
- * stdio surface, and turning one prompt into a final answer plus a stop reason.
+ * Shared DSH runtime helpers: executable resolution, DSH_HOME/profile/route
+ * normalization, launch argv construction, credential discovery, and legacy
+ * ACP helpers retained for optional model catalog fallback and unit tests.
  *
- * Transport choice (evidence: docs/phase-0.1-resume-verification.md). The SDK
- * profile ('dsh --profile sdk') is an internal one-runtime-per-turn protocol:
- * its server creates a session for every id and refuses an id persisted by an
- * earlier process with 'session "<id>" already exists'. The ACP profile
- * ('dsh --profile acp') is the supported automation surface and does restore a
- * persisted session across processes through 'session/resume', so it is what
- * this plugin drives.
+ * The active control plane drives `dsh --profile sdk` via scripts/lib/sdk/
+ * and scripts/lib/daemon/.
  */
 
 import { spawn, spawnSync } from "node:child_process";

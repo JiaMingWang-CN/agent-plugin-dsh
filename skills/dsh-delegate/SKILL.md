@@ -90,10 +90,7 @@ Then pass `--model <id>`; the plugin resolves the provider from that catalog. Ad
 only when the same model id is offered by more than one provider. Leaving `--model` off keeps
 whatever the user's DSH is configured to use — prefer that unless they asked for a specific model.
 
-Two things to pass on if the user cares: reading the catalog requires a DSH session and ACP cannot
-delete sessions, so `models` leaves one empty session behind and prints its id; and a rejected
-`--model` already prints the whole catalog grouped by provider, so you do not need a second call to
-explain a failure.
+`models` reads the configured SDK routes without creating an empty session; if an explicit `--model` or `--effort` is rejected by DSH, the error message reports the failure directly.
 
 ## Flags
 

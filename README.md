@@ -127,7 +127,7 @@ node scripts/dsh-companion.mjs cancel <job-id>
 node scripts/dsh-companion.mjs task --resume "继续处理剩余问题"
 ```
 
-`--resume` 使用 ACP `session/resume` 恢复真实上下文。没有可续接会话时会直接失败，不会用摘要伪造历史。
+`--resume` 使用 SDK `session/resume` 恢复真实上下文。没有可续接会话时会直接失败，不会用摘要伪造历史。
 
 ### 5. 请求独立评审
 
@@ -265,13 +265,13 @@ node scripts/dsh-companion.mjs models --json
 需要注意：
 
 - 被取消的作业可能没有完整刷盘，因此不可续接。
-- 评审的“只读”默认是提示约束；文件系统保证来自 DSH 沙箱。
+- 评审默认启用守护进程只读硬门禁（协议层拒绝写审批）；文件系统级隔离仍来自 DSH 沙箱（`DSH_PERMISSION_MODE`）。
 - `transfer` 是有长度上限的转写，不是原生会话导入，也不支持 `.jsonl.zst`。
-- ACP 会把 `completed`、`aborted` 和 `blocked` 都映射为 `end_turn`，插件无法进一步区分。
-- `models` 与复审门会留下 DSH 会话，因为 ACP 没有删除会话的能力。
+- `dsh --profile sdk` 会精确区分 `completed`、`aborted` 和 `blocked`（CLI `--json` 同时输出兼容字段 `stopReason` 与精确字段 `sdkStopReason`，非 `completed` 返回非零退出码）。
+- `models` 静态读取 SDK 路由且不创建空会话；复审门使用无痕临时会话，不会替换用户的可续接任务。
 - pi 宿主不提供斜杠命令：用 `dsh_*` 工具，或 pi 自动生成的 `/skill:dsh-*`。
 - pi 会话的会话转写（`transfer`）仍未实现；`transfer` 只接受 Codex 与 Claude Code 的 JSONL。
-- 在 pi 中被中止的 DSH 任务：Windows 上终止插件进程会连带终止未分离的 ACP 子进程；POSIX 上被刻意分离的 DSH 运行时可能存活，用 `dsh_jobs` 的 `cancel` 停止它。
+- 在 pi 中被中止的 DSH 任务：可通过 `dsh_jobs` 的 `cancel` 精准停止对应会话的独立 `dsh --profile sdk` 进程树。
 - pi 项目级扩展与技能需要项目信任：`pi list` 查看已安装的源，会话内用 `/reload` 重载扩展与技能。
 
 ## 开发
@@ -281,7 +281,7 @@ npm test
 npm run setup
 ```
 
-修改版本时，请同步 `package.json`、两个 `plugin.json` 和 Claude marketplace 中的插件版本；测试会检查它们是否一致。
+修改版本时，请同步 `package.json`、两个 `plugin.json`、Claude marketplace 与 `.hermes-plugin/plugin.yaml` 共五处插件版本；测试会检查它们是否一致。
 
 ## 许可
 
