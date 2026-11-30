@@ -258,6 +258,10 @@ async function runTurn(session, contentBlocks, options = {}) {
       await sleep(cancelAfterMs);
       questionCancelled = true;
       sendNotification("user-question.cancelled", { requestId, sessionId });
+      const postCancelDelayMs = Number(process.env.FAKE_SDK_POST_CANCEL_DELAY_MS || "0");
+      if (postCancelDelayMs > 0) {
+        await sleep(postCancelDelayMs);
+      }
     } else {
       const res = await sendServerRequest("user-question/ask", { requestId, sessionId, questions });
       questionAnswers = res;

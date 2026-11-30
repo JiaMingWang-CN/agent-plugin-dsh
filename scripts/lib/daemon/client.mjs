@@ -127,11 +127,12 @@ async function probeHealth(info) {
 
 function tryAcquireDaemonLock(lockPath) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
     const fd = fs.openSync(lockPath, "wx");
-    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), "utf8");
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }), "utf8");
     fs.closeSync(fd);
-    return true;
+    return { acquired: true, token };
   } catch (error) {
     if (error?.code !== "EEXIST") {
       throw error;
@@ -141,22 +142,29 @@ function tryAcquireDaemonLock(lockPath) {
       const raw = JSON.parse(fs.readFileSync(lockPath, "utf8"));
       const deadOwner = Number.isFinite(raw?.pid) && !isProcessAlive(raw.pid);
       if (deadOwner || Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-        fs.unlinkSync(lockPath);
-        const fd = fs.openSync(lockPath, "wx");
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), "utf8");
-        fs.closeSync(fd);
-        return true;
+        const verify = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        if (verify?.token === raw?.token && verify?.pid === raw?.pid) {
+          fs.unlinkSync(lockPath);
+          const fd = fs.openSync(lockPath, "wx");
+          fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }), "utf8");
+          fs.closeSync(fd);
+          return { acquired: true, token };
+        }
       }
     } catch {
       // Another contender won the race.
     }
-    return false;
+    return { acquired: false, token: null };
   }
 }
 
-function releaseDaemonLock(lockPath) {
+function releaseDaemonLock(lockPath, expectedToken) {
   try {
-    if (fs.existsSync(lockPath)) {
+    if (!fs.existsSync(lockPath)) {
+      return;
+    }
+    const owner = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (owner?.token === expectedToken) {
       fs.unlinkSync(lockPath);
     }
   } catch {
@@ -179,7 +187,6 @@ export async function ensureDaemon(options = {}) {
           pid: health.pid || existing.pid
         };
       }
-      // Safe idle version upgrade
       await stopDaemonIfRunning({ env });
     }
   }
@@ -201,9 +208,9 @@ export async function ensureDaemon(options = {}) {
       }
     }
 
-    if (tryAcquireDaemonLock(lockPath)) {
+    const lock = tryAcquireDaemonLock(lockPath);
+    if (lock.acquired) {
       try {
-        // Double check inside lock
         const insideInfo = readDaemonInfo(env);
         const insideHealth = insideInfo ? await probeHealth(insideInfo) : null;
         if (insideHealth?.ok) {
@@ -247,7 +254,7 @@ export async function ensureDaemon(options = {}) {
         }
         throw new Error(`Timed out waiting for dsh-daemon to become healthy after ${timeoutMs}ms.`);
       } finally {
-        releaseDaemonLock(lockPath);
+        releaseDaemonLock(lockPath, lock.token);
       }
     }
 

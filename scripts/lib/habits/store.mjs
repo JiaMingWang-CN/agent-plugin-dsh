@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   resolveGlobalHabitsDir,
   resolveStateDir,
+  withStateLock,
   writeJsonAtomically
 } from "../state.mjs";
 import { resolveWorkspaceRoot } from "../workspace.mjs";
@@ -80,12 +81,27 @@ function readJsonOrDefault(filePath, fallback) {
   }
 }
 
+function sleepSync(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
 function writeTextAtomically(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temporary = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
     fs.writeFileSync(temporary, content, "utf8");
-    fs.renameSync(temporary, filePath);
+    const deadline = Date.now() + 2000;
+    for (;;) {
+      try {
+        fs.renameSync(temporary, filePath);
+        break;
+      } catch (error) {
+        if (!["EACCES", "EBUSY", "EPERM"].includes(error?.code) || Date.now() >= deadline) {
+          throw error;
+        }
+        sleepSync(10);
+      }
+    }
   } finally {
     if (fs.existsSync(temporary)) {
       fs.unlinkSync(temporary);
@@ -304,17 +320,23 @@ export function upsertHabitRule(cwd, rule, options = {}) {
     throw new Error("Workspace habit rules require a cwd.");
   }
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const globalData = loadGlobalHabits(env);
-  const workspaceData = ensureWorkspaceHabits(workspaceRoot, { env });
-  const rules = Array.isArray(workspaceData.rules) ? [...workspaceData.rules] : [];
-  const index = rules.findIndex((item) => item.id === id);
-  if (index === -1) {
-    rules.unshift({ createdAt: timestamp, ...entry });
-  } else {
-    rules[index] = { ...rules[index], ...entry };
-  }
-  saveWorkspaceHabits(workspaceRoot, { ...workspaceData, rules }, globalData, env);
-  return entry;
+  return withStateLock(
+    workspaceRoot,
+    () => {
+      const globalData = loadGlobalHabits(env);
+      const workspaceData = ensureWorkspaceHabits(workspaceRoot, { env });
+      const rules = Array.isArray(workspaceData.rules) ? [...workspaceData.rules] : [];
+      const index = rules.findIndex((item) => item.id === id);
+      if (index === -1) {
+        rules.unshift({ createdAt: timestamp, ...entry });
+      } else {
+        rules[index] = { ...rules[index], ...entry };
+      }
+      saveWorkspaceHabits(workspaceRoot, { ...workspaceData, rules }, globalData, env);
+      return entry;
+    },
+    env
+  );
 }
 
 export function removeHabitRule(cwd, ruleId, scope, options = {}) {
@@ -357,44 +379,50 @@ export function removeHabitRule(cwd, ruleId, scope, options = {}) {
 export function recordHumanDecision(cwd, decision, options = {}) {
   const env = options.env ?? process.env;
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const globalData = loadGlobalHabits(env);
-  const workspaceData = ensureWorkspaceHabits(workspaceRoot, { env });
+  return withStateLock(
+    workspaceRoot,
+    () => {
+      const globalData = loadGlobalHabits(env);
+      const workspaceData = ensureWorkspaceHabits(workspaceRoot, { env });
 
-  const record = {
-    interactionId: String(decision?.interactionId ?? ""),
-    kind: decision?.kind === "question" ? "question" : "approval",
-    summary: String(decision?.summary ?? "").trim(),
-    outcome: String(decision?.outcome ?? "").trim(),
-    rationale: typeof decision?.rationale === "string" && decision.rationale.trim() ? decision.rationale.trim() : null,
-    timestamp: nowIso()
-  };
+      const record = {
+        interactionId: String(decision?.interactionId ?? ""),
+        kind: decision?.kind === "question" ? "question" : "approval",
+        summary: String(decision?.summary ?? "").trim(),
+        outcome: String(decision?.outcome ?? "").trim(),
+        rationale: typeof decision?.rationale === "string" && decision.rationale.trim() ? decision.rationale.trim() : null,
+        timestamp: nowIso()
+      };
 
-  const decisions = [record, ...(Array.isArray(workspaceData.decisions) ? workspaceData.decisions : [])].slice(
-    0,
-    MAX_DECISIONS
+      const decisions = [record, ...(Array.isArray(workspaceData.decisions) ? workspaceData.decisions : [])].slice(
+        0,
+        MAX_DECISIONS
+      );
+      let rules = Array.isArray(workspaceData.rules) ? [...workspaceData.rules] : [];
+      if (typeof decision?.extractedRuleText === "string" && decision.extractedRuleText.trim()) {
+        const text = decision.extractedRuleText.trim();
+        const id = generateRuleId("workspace", text);
+        const idx = rules.findIndex((item) => item.id === id);
+        const ruleEntry = {
+          id,
+          scope: "workspace",
+          text,
+          pinned: false,
+          category: "learned",
+          source: "human-decision",
+          createdAt: record.timestamp,
+          updatedAt: record.timestamp
+        };
+        if (idx === -1) {
+          rules.unshift(ruleEntry);
+        } else {
+          rules[idx] = { ...rules[idx], ...ruleEntry };
+        }
+      }
+
+      const saved = saveWorkspaceHabits(workspaceRoot, { ...workspaceData, decisions, rules }, globalData, env);
+      return { record, workspace: saved.workspace, promptDigest: saved.promptDigest };
+    },
+    env
   );
-  let rules = Array.isArray(workspaceData.rules) ? [...workspaceData.rules] : [];
-  if (typeof decision?.extractedRuleText === "string" && decision.extractedRuleText.trim()) {
-    const text = decision.extractedRuleText.trim();
-    const id = generateRuleId("workspace", text);
-    const idx = rules.findIndex((item) => item.id === id);
-    const ruleEntry = {
-      id,
-      scope: "workspace",
-      text,
-      pinned: false,
-      category: "learned",
-      source: "human-decision",
-      createdAt: record.timestamp,
-      updatedAt: record.timestamp
-    };
-    if (idx === -1) {
-      rules.unshift(ruleEntry);
-    } else {
-      rules[idx] = { ...rules[idx], ...ruleEntry };
-    }
-  }
-
-  const saved = saveWorkspaceHabits(workspaceRoot, { ...workspaceData, decisions, rules }, globalData, env);
-  return { record, workspace: saved.workspace, promptDigest: saved.promptDigest };
 }

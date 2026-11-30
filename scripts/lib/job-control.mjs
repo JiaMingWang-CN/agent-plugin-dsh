@@ -80,8 +80,8 @@ export function enrichJob(job, options = {}) {
   };
 }
 
-export function readStoredJob(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
+export function readStoredJob(workspaceRoot, jobId, env = process.env) {
+  const jobFile = resolveJobFile(workspaceRoot, jobId, env);
   if (!fs.existsSync(jobFile)) {
     return null;
   }
@@ -111,9 +111,10 @@ export function matchJobReference(jobs, reference, predicate = () => true) {
 }
 
 export function buildStatusSnapshot(cwd, options = {}) {
+  const env = options.env ?? process.env;
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const config = getConfig(workspaceRoot, env);
+  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot, env));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -135,8 +136,9 @@ export function buildStatusSnapshot(cwd, options = {}) {
 }
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
+  const env = options.env ?? process.env;
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot, env));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run the dsh-jobs skill to inspect known jobs.`);
@@ -148,9 +150,9 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-export function resolveResultJob(cwd, reference) {
+export function resolveResultJob(cwd, reference, env = process.env) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot, env));
   let selected = null;
   try {
     selected = matchJobReference(jobs, reference, (job) => TERMINAL_STATUSES.has(job.status));
@@ -172,9 +174,9 @@ export function resolveResultJob(cwd, reference) {
   throw new Error("No finished DSH jobs found for this repository yet.");
 }
 
-export function resolveCancelableJob(cwd, reference) {
+export function resolveCancelableJob(cwd, reference, env = process.env) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot, env));
   const activeJobs = jobs.filter((job) => isActiveJobStatus(job.status));
 
   if (reference) {

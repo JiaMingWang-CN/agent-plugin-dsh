@@ -9,6 +9,8 @@ export class McpStdioServer {
     this.tools = new Map();
     this.useContentLength = false;
     this.buffer = Buffer.alloc(0);
+    this.inFlight = 0;
+    this.stdinEnded = false;
 
     for (const tool of tools) {
       this.registerTool(tool);
@@ -115,33 +117,46 @@ export class McpStdioServer {
     }
   }
 
+  #maybeExit() {
+    if (this.stdinEnded && this.inFlight === 0) {
+      process.exit(0);
+    }
+  }
+
   #drainBuffer() {
     for (;;) {
+      // Skip leading CR/LF blank lines between frames
+      while (this.buffer.length > 0 && (this.buffer[0] === 0x0d || this.buffer[0] === 0x0a)) {
+        this.buffer = this.buffer.subarray(1);
+      }
       if (this.buffer.length === 0) {
         return;
       }
-      const head = this.buffer.subarray(0, Math.min(32, this.buffer.length)).toString("utf8");
-      if (/^Content-Length:/i.test(head)) {
-        this.useContentLength = true;
+
+      // Detect HTTP-style header framing (Content-Length / Content-Type in any order)
+      const firstByte = this.buffer[0];
+      if (firstByte !== 0x7b && firstByte !== 0x5b) {
         const sepIdx = this.buffer.indexOf("\r\n\r\n");
-        if (sepIdx < 0) {
+        const altSepIdx = sepIdx < 0 ? this.buffer.indexOf("\n\n") : -1;
+        const headerEnd = sepIdx >= 0 ? sepIdx : altSepIdx;
+        const sepLen = sepIdx >= 0 ? 4 : 2;
+        if (headerEnd < 0) {
           return;
         }
-        const headerText = this.buffer.subarray(0, sepIdx).toString("utf8");
-        const match = headerText.match(/Content-Length:\s*(\d+)/i);
-        if (!match) {
-          this.buffer = this.buffer.subarray(sepIdx + 4);
+        const headerText = this.buffer.subarray(0, headerEnd).toString("utf8");
+        const match = headerText.match(/^Content-Length:\s*(\d+)/im);
+        if (match) {
+          this.useContentLength = true;
+          const contentLen = Number(match[1]);
+          const bodyStart = headerEnd + sepLen;
+          if (this.buffer.length < bodyStart + contentLen) {
+            return;
+          }
+          const bodyText = this.buffer.subarray(bodyStart, bodyStart + contentLen).toString("utf8");
+          this.buffer = this.buffer.subarray(bodyStart + contentLen);
+          this.#dispatchRaw(bodyText);
           continue;
         }
-        const contentLen = Number(match[1]);
-        const bodyStart = sepIdx + 4;
-        if (this.buffer.length < bodyStart + contentLen) {
-          return;
-        }
-        const bodyText = this.buffer.subarray(bodyStart, bodyStart + contentLen).toString("utf8");
-        this.buffer = this.buffer.subarray(bodyStart + contentLen);
-        this.#dispatchRaw(bodyText);
-        continue;
       }
 
       const nlIdx = this.buffer.indexOf(0x0a);
@@ -163,12 +178,18 @@ export class McpStdioServer {
     } catch {
       return;
     }
-    this.#handleMessage(frame).catch((error) => {
-      process.stderr.write(`[dsh-mcp] handler error: ${error instanceof Error ? error.message : String(error)}\n`);
-      if (frame.id !== undefined) {
-        this.#sendError(frame.id, -32603, error instanceof Error ? error.message : String(error));
-      }
-    });
+    this.inFlight += 1;
+    this.#handleMessage(frame)
+      .catch((error) => {
+        process.stderr.write(`[dsh-mcp] handler error: ${error instanceof Error ? error.message : String(error)}\n`);
+        if (frame.id !== undefined) {
+          this.#sendError(frame.id, -32603, error instanceof Error ? error.message : String(error));
+        }
+      })
+      .finally(() => {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        this.#maybeExit();
+      });
   }
 
   start() {
@@ -178,7 +199,8 @@ export class McpStdioServer {
       this.#drainBuffer();
     });
     process.stdin.on("end", () => {
-      process.exit(0);
+      this.stdinEnded = true;
+      this.#maybeExit();
     });
   }
 }

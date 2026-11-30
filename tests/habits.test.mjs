@@ -119,18 +119,49 @@ describe("state v2 & two-layer habits", () => {
     assert.ok(snap.promptDigest.length <= MAX_HABITS_PROMPT_CHARS);
   });
 
-  it("applyWaitingState does not overwrite terminal jobs", () => {
+  it("applyWaitingState does not overwrite terminal jobs", async () => {
     const dataRoot = tempDir("dsh-wait-term-data-");
     const ws = tempDir("dsh-wait-term-ws-");
-    process.env.DSH_COMPANION_DATA = dataRoot;
+    const localEnv = { DSH_COMPANION_DATA: dataRoot };
 
+    const { applyTerminalState } = await import("../scripts/lib/tracked-jobs.mjs");
     const jobId = "job-wait-term";
-    const waiting = applyWaitingState(ws, jobId, {
-      sessionId: "ses-w",
-      pendingInteractions: [{ interactionId: "i1", kind: "question" }],
-      summary: "Waiting"
-    });
-    assert.equal(waiting.applied, true);
-    assert.equal(waiting.job.status, "waiting_human");
+    applyTerminalState(ws, jobId, { status: "completed", phase: "done", exitStatus: 0 }, localEnv);
+
+    const waiting = applyWaitingState(
+      ws,
+      jobId,
+      {
+        sessionId: "ses-w",
+        pendingInteractions: [{ interactionId: "i1", kind: "question" }],
+        summary: "Waiting"
+      },
+      localEnv
+    );
+    assert.equal(waiting.applied, false, "terminal job must not be overwritten by waiting_human");
+    assert.equal(waiting.job.status, "completed");
+  });
+
+  it("C2: state and habits respect local env without touching real ~/.dsh-companion", () => {
+    const dataRoot = tempDir("dsh-c2-iso-data-");
+    const ws = tempDir("dsh-c2-iso-ws-");
+    const prev = process.env.DSH_COMPANION_DATA;
+    delete process.env.DSH_COMPANION_DATA;
+    try {
+      const localEnv = { DSH_COMPANION_DATA: dataRoot };
+      setHermesBinding(ws, { sessionKey: "iso:1", platform: "cli", chatId: "1" }, localEnv);
+      assert.equal(getHermesBinding(ws, localEnv).sessionKey, "iso:1");
+      upsertHabitRule(ws, { scope: "workspace", text: "Isolated rule" }, { env: localEnv });
+
+      const realStateDir = path.join(os.homedir(), ".dsh-companion", "state");
+      if (fs.existsSync(realStateDir)) {
+        const leaked = fs.readdirSync(realStateDir).filter((name) => name.includes(path.basename(ws)));
+        assert.deepEqual(leaked, [], "local env must never leak into real ~/.dsh-companion");
+      }
+    } finally {
+      if (prev !== undefined) {
+        process.env.DSH_COMPANION_DATA = prev;
+      }
+    }
   });
 });

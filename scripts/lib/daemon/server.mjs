@@ -192,7 +192,7 @@ export async function startDaemonServer(options = {}) {
       if (method === "GET" && jobResultMatch) {
         const cwd = url.searchParams.get("cwd") || process.cwd();
         const jobId = decodeURIComponent(jobResultMatch[1]);
-        const resolved = resolveResultJob(cwd, jobId === "latest" ? null : jobId);
+        const resolved = resolveResultJob(cwd, jobId === "latest" ? null : jobId, env);
         sendJson(res, 200, resolved);
         return;
       }
@@ -219,6 +219,28 @@ export async function startDaemonServer(options = {}) {
         return;
       }
 
+      const singleInteractionMatch = pathname.match(/^\/v1\/interactions\/([^/]+)$/);
+      if (method === "GET" && singleInteractionMatch) {
+        const interaction = pool.getInteraction(decodeURIComponent(singleInteractionMatch[1]));
+        if (!interaction) {
+          sendJson(res, 404, { error: "Interaction not found" });
+          return;
+        }
+        sendJson(res, 200, { interaction });
+        return;
+      }
+
+      const degradeMatch = pathname.match(/^\/v1\/interactions\/([^/]+)\/degrade$/);
+      if (method === "POST" && degradeMatch) {
+        const body = await readJsonBody(req);
+        const result = pool.degradeInteractionToHuman(
+          decodeURIComponent(degradeMatch[1]),
+          body.reason || "Hermes delegate failed"
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
       const respondMatch = pathname.match(/^\/v1\/interactions\/([^/]+)\/respond$/);
       if (method === "POST" && respondMatch) {
         const body = await readJsonBody(req);
@@ -230,7 +252,7 @@ export async function startDaemonServer(options = {}) {
       if (method === "GET" && pathname === "/v1/sessions") {
         const cwd = url.searchParams.get("cwd") || process.cwd();
         const workspaceRoot = resolveWorkspaceRoot(cwd);
-        const sessions = listSessions(workspaceRoot).map((s) => ({
+        const sessions = listSessions(workspaceRoot, env).map((s) => ({
           ...s,
           activeWorker: pool.workers.has(s.sessionId),
           liveState: pool.workers.get(s.sessionId)?.state ?? s.status ?? "idle"
@@ -338,18 +360,22 @@ export async function startDaemonServer(options = {}) {
         const body = await readJsonBody(req);
         const cwd = body.cwd || process.cwd();
         if (body.sessionKey === null) {
-          sendJson(res, 200, { binding: setHermesBinding(cwd, null) });
+          sendJson(res, 200, { binding: setHermesBinding(cwd, null, env) });
           return;
         }
         if (!body.sessionKey) {
-          sendJson(res, 200, { binding: getHermesBinding(cwd) });
+          sendJson(res, 200, { binding: getHermesBinding(cwd, env) });
           return;
         }
-        const binding = setHermesBinding(cwd, {
-          sessionKey: body.sessionKey,
-          platform: body.platform ?? null,
-          chatId: body.chatId ?? null
-        });
+        const binding = setHermesBinding(
+          cwd,
+          {
+            sessionKey: body.sessionKey,
+            platform: body.platform ?? null,
+            chatId: body.chatId ?? null
+          },
+          env
+        );
         sendJson(res, 200, { binding });
         return;
       }

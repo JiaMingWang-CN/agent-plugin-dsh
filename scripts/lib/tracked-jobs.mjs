@@ -48,8 +48,8 @@ export function appendLogBlock(logFile, title, body) {
   fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
 }
 
-export function createJobLogFile(workspaceRoot, jobId, title) {
-  const logFile = resolveJobLogFile(workspaceRoot, jobId);
+export function createJobLogFile(workspaceRoot, jobId, title, env = process.env) {
+  const logFile = resolveJobLogFile(workspaceRoot, jobId, env);
   fs.writeFileSync(logFile, "", "utf8");
   if (title) {
     appendLogLine(logFile, `Starting ${title}.`);
@@ -57,78 +57,85 @@ export function createJobLogFile(workspaceRoot, jobId, title) {
   return logFile;
 }
 
-export function readStoredJobOrNull(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
+export function readStoredJobOrNull(workspaceRoot, jobId, env = process.env) {
+  const jobFile = resolveJobFile(workspaceRoot, jobId, env);
   return fs.existsSync(jobFile) ? readJobFile(jobFile) : null;
 }
 
-/**
- * Apply one terminal record unless a terminal record already exists.
- *
- * A cancellation that lands while the worker is finishing must win: the worker
- * never rewrites an existing terminal status, so a cancelled job cannot come
- * back as completed.
- *
- * @returns `{ applied, job }` where `job` is the stored record either way.
- */
-export function applyTerminalState(workspaceRoot, jobId, patch) {
-  return withStateLock(workspaceRoot, () => {
-    const existing = readStoredJobOrNull(workspaceRoot, jobId);
-    if (existing && TERMINAL_STATUSES.has(existing.status)) {
-      return { applied: false, job: existing };
-    }
-    const next = { ...(existing ?? {}), ...patch, updatedAt: nowIso() };
-    writeJobFile(workspaceRoot, jobId, next);
-    upsertJob(workspaceRoot, {
-      id: jobId,
-      status: next.status,
-      phase: next.phase,
-      pid: null,
-      sessionId: next.sessionId ?? null,
-      summary: next.summary ?? null,
-      stopReason: next.stopReason ?? null,
-      exitStatus: next.exitStatus ?? null,
-      result: next.result ?? null,
-      errorMessage: next.errorMessage ?? null,
-      completedAt: next.completedAt ?? null
-    });
-    return { applied: true, job: next };
-  });
+export function applyTerminalState(workspaceRoot, jobId, patch, env = process.env) {
+  return withStateLock(
+    workspaceRoot,
+    () => {
+      const existing = readStoredJobOrNull(workspaceRoot, jobId, env);
+      if (existing && TERMINAL_STATUSES.has(existing.status)) {
+        return { applied: false, job: existing };
+      }
+      const next = { ...(existing ?? {}), ...patch, updatedAt: nowIso() };
+      writeJobFile(workspaceRoot, jobId, next, env);
+      upsertJob(
+        workspaceRoot,
+        {
+          id: jobId,
+          status: next.status,
+          phase: next.phase,
+          pid: null,
+          sessionId: next.sessionId ?? null,
+          summary: next.summary ?? null,
+          stopReason: next.stopReason ?? null,
+          exitStatus: next.exitStatus ?? null,
+          result: next.result ?? null,
+          errorMessage: next.errorMessage ?? null,
+          completedAt: next.completedAt ?? null
+        },
+        env
+      );
+      return { applied: true, job: next };
+    },
+    env
+  );
 }
 
-export function applyWaitingState(workspaceRoot, jobId, patch) {
-  return withStateLock(workspaceRoot, () => {
-    const existing = readStoredJobOrNull(workspaceRoot, jobId);
-    if (existing && TERMINAL_STATUSES.has(existing.status)) {
-      return { applied: false, job: existing };
-    }
-    const timestamp = nowIso();
-    const pendingInteractions = Array.isArray(patch?.pendingInteractions) ? patch.pendingInteractions : [];
-    const next = {
-      ...(existing ?? { id: jobId, workspaceRoot, createdAt: timestamp }),
-      status: "waiting_human",
-      phase: "waiting_human",
-      sessionId: patch?.sessionId ?? existing?.sessionId ?? null,
-      pendingInteractions,
-      pendingInteractionIds: pendingInteractions.map((item) => item?.interactionId ?? item?.id).filter(Boolean),
-      summary: patch?.summary ?? existing?.summary ?? null,
-      logFile: patch?.logFile ?? existing?.logFile ?? null,
-      exitStatus: WAITING_HUMAN_EXIT_STATUS,
-      updatedAt: timestamp
-    };
-    writeJobFile(workspaceRoot, jobId, next);
-    upsertJob(workspaceRoot, {
-      id: jobId,
-      status: next.status,
-      phase: next.phase,
-      sessionId: next.sessionId,
-      pendingInteractionIds: next.pendingInteractionIds,
-      summary: next.summary,
-      logFile: next.logFile,
-      exitStatus: WAITING_HUMAN_EXIT_STATUS
-    });
-    return { applied: true, job: next };
-  });
+export function applyWaitingState(workspaceRoot, jobId, patch, env = process.env) {
+  return withStateLock(
+    workspaceRoot,
+    () => {
+      const existing = readStoredJobOrNull(workspaceRoot, jobId, env);
+      if (existing && TERMINAL_STATUSES.has(existing.status)) {
+        return { applied: false, job: existing };
+      }
+      const timestamp = nowIso();
+      const pendingInteractions = Array.isArray(patch?.pendingInteractions) ? patch.pendingInteractions : [];
+      const next = {
+        ...(existing ?? { id: jobId, workspaceRoot, createdAt: timestamp }),
+        status: "waiting_human",
+        phase: "waiting_human",
+        sessionId: patch?.sessionId ?? existing?.sessionId ?? null,
+        pendingInteractions,
+        pendingInteractionIds: pendingInteractions.map((item) => item?.interactionId ?? item?.id).filter(Boolean),
+        summary: patch?.summary ?? existing?.summary ?? null,
+        logFile: patch?.logFile ?? existing?.logFile ?? null,
+        exitStatus: WAITING_HUMAN_EXIT_STATUS,
+        updatedAt: timestamp
+      };
+      writeJobFile(workspaceRoot, jobId, next, env);
+      upsertJob(
+        workspaceRoot,
+        {
+          id: jobId,
+          status: next.status,
+          phase: next.phase,
+          sessionId: next.sessionId,
+          pendingInteractionIds: next.pendingInteractionIds,
+          summary: next.summary,
+          logFile: next.logFile,
+          exitStatus: WAITING_HUMAN_EXIT_STATUS
+        },
+        env
+      );
+      return { applied: true, job: next };
+    },
+    env
+  );
 }
 
 export function createJobProgressUpdater(workspaceRoot, jobId) {

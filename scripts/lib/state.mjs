@@ -119,8 +119,8 @@ function removeStaleLock(lockFile) {
 }
 
 /** Serialize every read-modify-write operation for one workspace across processes. */
-export function withStateLock(cwd, action) {
-  const stateDir = resolveStateDir(cwd);
+export function withStateLock(cwd, action, env = process.env) {
+  const stateDir = resolveStateDir(cwd, env);
   const held = heldLocks.get(stateDir);
   if (held) {
     held.depth += 1;
@@ -131,7 +131,7 @@ export function withStateLock(cwd, action) {
     }
   }
 
-  ensureStateDir(cwd);
+  ensureStateDir(cwd, env);
   const lockFile = path.join(stateDir, LOCK_FILE_NAME);
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
@@ -254,9 +254,9 @@ function removeFileIfExists(filePath) {
   }
 }
 
-function saveStateUnlocked(cwd, state) {
-  const previous = loadState(cwd);
-  ensureStateDir(cwd);
+function saveStateUnlocked(cwd, state, env = process.env) {
+  const previous = loadState(cwd, env);
+  ensureStateDir(cwd, env);
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextSessions = pruneSessions(state.sessions ?? previous.sessions ?? []);
   const nextHermesBinding =
@@ -277,24 +277,28 @@ function saveStateUnlocked(cwd, state) {
     if (retainedIds.has(job.id)) {
       continue;
     }
-    removeJobFile(resolveJobFile(cwd, job.id));
+    removeJobFile(resolveJobFile(cwd, job.id, env));
     removeFileIfExists(job.logFile);
   }
 
-  writeJsonAtomically(resolveStateFile(cwd), nextState);
+  writeJsonAtomically(resolveStateFile(cwd, env), nextState);
   return nextState;
 }
 
-export function saveState(cwd, state) {
-  return withStateLock(cwd, () => saveStateUnlocked(cwd, state));
+export function saveState(cwd, state, env = process.env) {
+  return withStateLock(cwd, () => saveStateUnlocked(cwd, state, env), env);
 }
 
-export function updateState(cwd, mutate) {
-  return withStateLock(cwd, () => {
-    const state = loadState(cwd);
-    mutate(state);
-    return saveStateUnlocked(cwd, state);
-  });
+export function updateState(cwd, mutate, env = process.env) {
+  return withStateLock(
+    cwd,
+    () => {
+      const state = loadState(cwd, env);
+      mutate(state);
+      return saveStateUnlocked(cwd, state, env);
+    },
+    env
+  );
 }
 
 export function generateJobId(prefix = "job") {
@@ -302,50 +306,81 @@ export function generateJobId(prefix = "job") {
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
 
-export function upsertJob(cwd, jobPatch) {
-  return updateState(cwd, (state) => {
-    const timestamp = nowIso();
-    const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
-    if (existingIndex === -1) {
-      state.jobs.unshift({
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        ...jobPatch
-      });
-      return;
-    }
-    state.jobs[existingIndex] = {
-      ...state.jobs[existingIndex],
-      ...jobPatch,
-      updatedAt: timestamp
-    };
-  });
+export function upsertJob(cwd, jobPatch, env = process.env) {
+  return updateState(
+    cwd,
+    (state) => {
+      const timestamp = nowIso();
+      const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
+      if (existingIndex === -1) {
+        state.jobs.unshift({
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          ...jobPatch
+        });
+        return;
+      }
+      state.jobs[existingIndex] = {
+        ...state.jobs[existingIndex],
+        ...jobPatch,
+        updatedAt: timestamp
+      };
+    },
+    env
+  );
 }
 
-export function listJobs(cwd) {
-  return loadState(cwd).jobs;
+export function listJobs(cwd, env = process.env) {
+  return loadState(cwd, env).jobs;
 }
 
-export function setConfig(cwd, key, value) {
-  return updateState(cwd, (state) => {
-    state.config = {
-      ...state.config,
-      [key]: value
-    };
-  });
+export function setConfig(cwd, key, value, env = process.env) {
+  return updateState(
+    cwd,
+    (state) => {
+      state.config = {
+        ...state.config,
+        [key]: value
+      };
+    },
+    env
+  );
 }
 
-export function getConfig(cwd) {
-  return loadState(cwd).config;
+export function getConfig(cwd, env = process.env) {
+  return loadState(cwd, env).config;
 }
 
-export function writeJobFile(cwd, jobId, payload) {
-  return withStateLock(cwd, () => {
-    ensureStateDir(cwd);
-    const jobFile = resolveJobFile(cwd, jobId);
-    writeJsonAtomically(jobFile, payload);
-    return jobFile;
-  });
+export function getGlobalConfig(env = process.env) {
+  const filePath = path.join(resolveDataRoot(env), "config.json");
+  if (!fs.existsSync(filePath)) {
+    return { governanceMode: null };
+  }
+  try {
+    return { governanceMode: null, ...JSON.parse(fs.readFileSync(filePath, "utf8")) };
+  } catch {
+    return { governanceMode: null };
+  }
+}
+
+export function setGlobalConfig(key, value, env = process.env) {
+  const filePath = path.join(resolveDataRoot(env), "config.json");
+  const next = { ...getGlobalConfig(env), [key]: value, updatedAt: nowIso() };
+  writeJsonAtomically(filePath, next);
+  return next;
+}
+
+export function writeJobFile(cwd, jobId, payload, env = process.env) {
+  return withStateLock(
+    cwd,
+    () => {
+      ensureStateDir(cwd, env);
+      const jobFile = resolveJobFile(cwd, jobId, env);
+      writeJsonAtomically(jobFile, payload);
+      return jobFile;
+    },
+    env
+  );
 }
 
 export function readJobFile(jobFile) {
@@ -358,58 +393,66 @@ function removeJobFile(jobFile) {
   }
 }
 
-export function resolveJobLogFile(cwd, jobId) {
-  ensureStateDir(cwd);
-  return path.join(resolveJobsDir(cwd), `${jobId}.log`);
+export function resolveJobLogFile(cwd, jobId, env = process.env) {
+  ensureStateDir(cwd, env);
+  return path.join(resolveJobsDir(cwd, env), `${jobId}.log`);
 }
 
-export function resolveJobFile(cwd, jobId) {
-  ensureStateDir(cwd);
-  return path.join(resolveJobsDir(cwd), `${jobId}.json`);
+export function resolveJobFile(cwd, jobId, env = process.env) {
+  ensureStateDir(cwd, env);
+  return path.join(resolveJobsDir(cwd, env), `${jobId}.json`);
 }
 
-export function upsertSession(cwd, patch) {
+export function upsertSession(cwd, patch, env = process.env) {
   if (!patch || typeof patch.sessionId !== "string" || !patch.sessionId.trim()) {
     throw new Error("upsertSession requires a non-empty sessionId.");
   }
   let savedRecord = null;
-  updateState(cwd, (state) => {
-    const timestamp = nowIso();
-    const sessionId = patch.sessionId.trim();
-    const existingIndex = state.sessions.findIndex((entry) => entry.sessionId === sessionId);
-    if (existingIndex === -1) {
+  updateState(
+    cwd,
+    (state) => {
+      const timestamp = nowIso();
+      const sessionId = patch.sessionId.trim();
+      const existingIndex = state.sessions.findIndex((entry) => entry.sessionId === sessionId);
+      if (existingIndex === -1) {
+        savedRecord = {
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          ...patch,
+          sessionId
+        };
+        state.sessions.unshift(savedRecord);
+        return;
+      }
       savedRecord = {
-        createdAt: timestamp,
-        updatedAt: timestamp,
+        ...state.sessions[existingIndex],
         ...patch,
-        sessionId
+        sessionId,
+        updatedAt: timestamp
       };
-      state.sessions.unshift(savedRecord);
-      return;
-    }
-    savedRecord = {
-      ...state.sessions[existingIndex],
-      ...patch,
-      sessionId,
-      updatedAt: timestamp
-    };
-    state.sessions[existingIndex] = savedRecord;
-  });
+      state.sessions[existingIndex] = savedRecord;
+    },
+    env
+  );
   return savedRecord;
 }
 
-export function listSessions(cwd) {
-  return loadState(cwd).sessions;
+export function listSessions(cwd, env = process.env) {
+  return loadState(cwd, env).sessions;
 }
 
-export function setHermesBinding(cwd, binding) {
+export function setHermesBinding(cwd, binding, env = process.env) {
   const normalized = binding == null ? null : normalizeHermesBinding({ ...binding, updatedAt: nowIso() });
-  updateState(cwd, (state) => {
-    state.hermesBinding = normalized;
-  });
+  updateState(
+    cwd,
+    (state) => {
+      state.hermesBinding = normalized;
+    },
+    env
+  );
   return normalized;
 }
 
-export function getHermesBinding(cwd) {
-  return loadState(cwd).hermesBinding ?? null;
+export function getHermesBinding(cwd, env = process.env) {
+  return loadState(cwd, env).hermesBinding ?? null;
 }

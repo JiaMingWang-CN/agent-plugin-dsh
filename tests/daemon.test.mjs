@@ -265,4 +265,92 @@ describe("dsh-daemon control plane & isolated session worker pool", () => {
     assert.equal(switched.status, "completed");
     assert.match(switched.finalResponse, /deepseek-v4-pro/);
   });
+
+  it("C3: late answer while original turn is still running succeeds via followup and preserves readOnly", async () => {
+    const { ws, env } = makeDaemonSandbox("dsh-daemon-c3");
+
+    const run = await daemonRequest(
+      "POST",
+      "/v1/runs",
+      {
+        cwd: ws,
+        sessionId: "ses_c3",
+        prompt: "read-only timed question",
+        readOnly: true,
+        wait: true,
+        env: {
+          FAKE_SDK_ASK_QUESTION: "1",
+          FAKE_SDK_CANCEL_QUESTION_MS: "80",
+          FAKE_SDK_POST_CANCEL_DELAY_MS: "450",
+          FAKE_SDK_REPLIES_JSON: JSON.stringify(["FIRST-STILL-RUNNING", "LATE-FOLLOWUP-OK"])
+        }
+      },
+      { env }
+    );
+
+    assert.equal(run.status, "waiting_human");
+    const interactionId = run.pendingInteractions[0].interactionId;
+
+    // Wait past 80ms cancel window, but STILL INSIDE the 450ms post-cancel running window!
+    await new Promise((resolve) => setTimeout(resolve, 160));
+
+    const lateRes = await daemonRequest(
+      "POST",
+      `/v1/interactions/${interactionId}/respond`,
+      {
+        cwd: ws,
+        answers: [{ id: "q1", selected: ["Yes"] }],
+        rationale: "Keep read-only",
+        wait: true
+      },
+      { env }
+    );
+
+    assert.equal(lateRes.delivery, "continued_via_prompt");
+    assert.equal(lateRes.job.status, "completed");
+    assert.equal(lateRes.job.readOnly, true, "late answer must preserve original readOnly constraint");
+    assert.equal(lateRes.job.result.finalResponse, "LATE-FOLLOWUP-OK");
+  });
+
+  it("cancel terminates spawned child process tree (FAKE_SDK_SPAWN_CHILD)", async () => {
+    const { ws, env } = makeDaemonSandbox("dsh-daemon-child");
+    const childPidFile = path.join(ws, "spawned-child.pid");
+
+    const run = await daemonRequest(
+      "POST",
+      "/v1/runs",
+      {
+        cwd: ws,
+        sessionId: "ses_child",
+        prompt: "spawn child",
+        wait: false,
+        env: { FAKE_SDK_DELAY_MS: "30000", FAKE_SDK_SPAWN_CHILD: childPidFile }
+      },
+      { env }
+    );
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !fs.existsSync(childPidFile)) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(fs.existsSync(childPidFile), true, "fake sdk should have written child pid");
+    const childPid = Number(fs.readFileSync(childPidFile, "utf8").trim());
+    assert.ok(Number.isFinite(childPid) && childPid > 0);
+
+    const cancelled = await daemonRequest("POST", `/v1/jobs/${run.jobId}/cancel`, { cwd: ws }, { env });
+    assert.equal(cancelled.status, "cancelled");
+
+    let alive = true;
+    const waitDeadline = Date.now() + 5000;
+    while (Date.now() < waitDeadline) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, "spawned child process must be terminated with session tree");
+  });
 });

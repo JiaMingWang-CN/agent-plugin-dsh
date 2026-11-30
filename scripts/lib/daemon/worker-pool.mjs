@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 
-import { DshRuntimeError, resolveDshHome } from "../dsh.mjs";
+import { resolveDshHome } from "../dsh.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
@@ -11,15 +10,16 @@ import {
 } from "../job-control.mjs";
 import {
   ensureWorkspaceHabits,
-  getHabitsSnapshot,
   recordHumanDecision
 } from "../habits/store.mjs";
 import {
   generateJobId,
   getConfig,
+  getGlobalConfig,
   listJobs,
   listSessions,
   setConfig,
+  setGlobalConfig,
   upsertJob,
   upsertSession,
   writeJobFile
@@ -120,25 +120,45 @@ export class SessionWorkerPool {
     if (sessionId && this.sessionGovernanceOverrides.has(sessionId)) {
       return this.sessionGovernanceOverrides.get(sessionId);
     }
-    const config = getConfig(workspaceRoot);
-    return config.governanceMode === "delegated" ? "delegated" : "supervised";
+    const wsConfig = getConfig(workspaceRoot, this.baseEnv);
+    if (wsConfig.governanceModeExplicit && (wsConfig.governanceMode === "supervised" || wsConfig.governanceMode === "delegated")) {
+      return wsConfig.governanceMode;
+    }
+    const globalCfg = getGlobalConfig(this.baseEnv);
+    if (globalCfg.governanceMode === "supervised" || globalCfg.governanceMode === "delegated") {
+      return globalCfg.governanceMode;
+    }
+    return wsConfig.governanceMode === "delegated" ? "delegated" : "supervised";
   }
 
   setGovernanceMode({ cwd, governanceMode, scope = "workspace", sessionId = null }) {
     if (governanceMode !== "supervised" && governanceMode !== "delegated") {
       throw makeError(`Invalid governance mode "${governanceMode}". Expected supervised or delegated.`, 400);
     }
+    if (scope === "global") {
+      setGlobalConfig("governanceMode", governanceMode, this.baseEnv);
+      for (const worker of this.workers.values()) {
+        if (!this.sessionGovernanceOverrides.has(worker.sessionId)) {
+          const wsCfg = getConfig(worker.workspaceRoot, this.baseEnv);
+          if (!wsCfg.governanceModeExplicit) {
+            worker.governanceMode = governanceMode;
+          }
+        }
+      }
+      return { scope: "global", governanceMode };
+    }
     const workspaceRoot = resolveWorkspaceRoot(cwd || process.cwd());
     if (scope === "session" && sessionId) {
       this.sessionGovernanceOverrides.set(sessionId, governanceMode);
-      upsertSession(workspaceRoot, { sessionId, governanceMode });
+      upsertSession(workspaceRoot, { sessionId, governanceMode }, this.baseEnv);
       const worker = this.workers.get(sessionId);
       if (worker) {
         worker.governanceMode = governanceMode;
       }
       return { scope: "session", sessionId, governanceMode };
     }
-    setConfig(workspaceRoot, "governanceMode", governanceMode);
+    setConfig(workspaceRoot, "governanceMode", governanceMode, this.baseEnv);
+    setConfig(workspaceRoot, "governanceModeExplicit", true, this.baseEnv);
     for (const worker of this.workers.values()) {
       if (worker.workspaceRoot === workspaceRoot && !this.sessionGovernanceOverrides.has(worker.sessionId)) {
         worker.governanceMode = governanceMode;
@@ -149,11 +169,14 @@ export class SessionWorkerPool {
 
   getGovernanceMode({ cwd, sessionId = null }) {
     const workspaceRoot = resolveWorkspaceRoot(cwd || process.cwd());
+    const wsCfg = getConfig(workspaceRoot, this.baseEnv);
+    const globalCfg = getGlobalConfig(this.baseEnv);
     return {
       workspaceRoot,
       sessionId,
       governanceMode: this.#resolveGovernanceMode(workspaceRoot, sessionId, null),
-      workspaceDefault: getConfig(workspaceRoot).governanceMode || "supervised",
+      workspaceDefault: wsCfg.governanceModeExplicit ? wsCfg.governanceMode : null,
+      globalDefault: globalCfg.governanceMode || null,
       sessionOverride: sessionId ? this.sessionGovernanceOverrides.get(sessionId) ?? null : null
     };
   }
@@ -173,7 +196,7 @@ export class SessionWorkerPool {
   }
 
   waitForJobChange(workspaceRoot, jobId, timeoutMs = 300000) {
-    const stored = readStoredJobOrNull(workspaceRoot, jobId);
+    const stored = readStoredJobOrNull(workspaceRoot, jobId, this.baseEnv);
     if (stored && (TERMINAL_STATUSES.has(stored.status) || stored.status === "waiting_human")) {
       return Promise.resolve(stored);
     }
@@ -188,7 +211,7 @@ export class SessionWorkerPool {
               arr.splice(idx, 1);
             }
           }
-          resolve(readStoredJobOrNull(workspaceRoot, jobId));
+          resolve(readStoredJobOrNull(workspaceRoot, jobId, this.baseEnv));
         }, timeoutMs);
       }
       const list = this.jobWaiters.get(jobId) || [];
@@ -248,8 +271,14 @@ export class SessionWorkerPool {
       questions: item.questions ?? null,
       classification: item.classification ?? null,
       governanceMode: item.governanceMode,
+      readOnly: Boolean(item.readOnly),
       createdAt: item.createdAt
     };
+  }
+
+  getInteraction(interactionId) {
+    const item = this.interactions.get(interactionId);
+    return item ? this.#publicInteraction(item) : null;
   }
 
   listPendingInteractions(cwd = null) {
@@ -267,26 +296,40 @@ export class SessionWorkerPool {
     return items;
   }
 
-  onHermesDisconnected() {
-    for (const item of this.interactions.values()) {
-      if (item.status !== "delegated_hermes") {
-        continue;
-      }
-      item.status = "pending";
-      const worker = this.workers.get(item.sessionId);
-      if (worker) {
-        worker.state = "waiting_human";
-      }
-      const pendingList = this.#getPendingForJob(item.jobId);
-      const waiting = applyWaitingState(item.workspaceRoot, item.jobId, {
+  degradeInteractionToHuman(interactionId, reason = "Hermes delegate unavailable") {
+    const item = this.interactions.get(interactionId);
+    if (!item || item.status !== "delegated_hermes") {
+      return { degraded: false, interaction: item ? this.#publicInteraction(item) : null };
+    }
+    item.status = "pending";
+    const worker = this.workers.get(item.sessionId);
+    if (worker) {
+      worker.state = "waiting_human";
+      appendLogLine(worker.logFile, `Interaction ${interactionId} degraded to waiting_human: ${reason}`);
+    }
+    const pendingList = this.#getPendingForJob(item.jobId);
+    const waiting = applyWaitingState(
+      item.workspaceRoot,
+      item.jobId,
+      {
         sessionId: item.sessionId,
         pendingInteractions: pendingList,
         summary: `Waiting for human response (${item.kind})`
-      });
-      if (waiting.applied) {
-        this.#notifyJobWaiters(item.jobId, waiting.job);
+      },
+      this.baseEnv
+    );
+    if (waiting.applied) {
+      this.#notifyJobWaiters(item.jobId, waiting.job);
+    }
+    this.onEvent("interaction.waiting_human", this.#publicInteraction(item));
+    return { degraded: true, interaction: this.#publicInteraction(item) };
+  }
+
+  onHermesDisconnected() {
+    for (const item of this.interactions.values()) {
+      if (item.status === "delegated_hermes") {
+        this.degradeInteractionToHuman(item.interactionId, "Hermes SSE disconnected");
       }
-      this.onEvent("interaction.waiting_human", this.#publicInteraction(item));
     }
   }
 
@@ -349,6 +392,7 @@ export class SessionWorkerPool {
       summary,
       classification,
       governanceMode: worker.governanceMode,
+      readOnly: worker.readOnly,
       createdAt: nowIso(),
       resolveFn: null
     };
@@ -363,12 +407,17 @@ export class SessionWorkerPool {
       } else {
         worker.state = "waiting_human";
         appendLogLine(worker.logFile, `Waiting for human approval ${interactionId} (${toolName}): ${classification.reason}`);
-        const waiting = applyWaitingState(worker.workspaceRoot, worker.activeJobId, {
-          sessionId: worker.sessionId,
-          pendingInteractions: this.#getPendingForJob(worker.activeJobId),
-          summary: `Waiting for approval: ${toolName}`,
-          logFile: worker.logFile
-        });
+        const waiting = applyWaitingState(
+          worker.workspaceRoot,
+          worker.activeJobId,
+          {
+            sessionId: worker.sessionId,
+            pendingInteractions: this.#getPendingForJob(worker.activeJobId),
+            summary: `Waiting for approval: ${toolName}`,
+            logFile: worker.logFile
+          },
+          this.baseEnv
+        );
         if (waiting.applied) {
           this.#notifyJobWaiters(worker.activeJobId, waiting.job);
         }
@@ -409,6 +458,7 @@ export class SessionWorkerPool {
       summary,
       classification,
       governanceMode: worker.governanceMode,
+      readOnly: worker.readOnly,
       createdAt: nowIso(),
       resolveFn: null
     };
@@ -423,12 +473,17 @@ export class SessionWorkerPool {
       } else {
         worker.state = "waiting_human";
         appendLogLine(worker.logFile, `Waiting for human answer ${interactionId}: ${summary}`);
-        const waiting = applyWaitingState(worker.workspaceRoot, worker.activeJobId, {
-          sessionId: worker.sessionId,
-          pendingInteractions: this.#getPendingForJob(worker.activeJobId),
-          summary: `Waiting for answer: ${summary}`,
-          logFile: worker.logFile
-        });
+        const waiting = applyWaitingState(
+          worker.workspaceRoot,
+          worker.activeJobId,
+          {
+            sessionId: worker.sessionId,
+            pendingInteractions: this.#getPendingForJob(worker.activeJobId),
+            summary: `Waiting for answer: ${summary}`,
+            logFile: worker.logFile
+          },
+          this.baseEnv
+        );
         if (waiting.applied) {
           this.#notifyJobWaiters(worker.activeJobId, waiting.job);
         }
@@ -482,6 +537,7 @@ export class SessionWorkerPool {
 
     if (method === "user-question.cancelled") {
       const reqId = params?.requestId;
+      let anyCancelled = false;
       for (const item of this.interactions.values()) {
         if (
           item.kind === "question" &&
@@ -489,6 +545,7 @@ export class SessionWorkerPool {
           (item.requestId === reqId || !reqId) &&
           (item.status === "pending" || item.status === "delegated_hermes")
         ) {
+          anyCancelled = true;
           item.status = "timed_out_cancelled";
           item.cancelledAt = Date.now();
           if (item.resolveFn) {
@@ -504,10 +561,15 @@ export class SessionWorkerPool {
           }, LATE_INTERACTION_TTL_MS).unref?.();
         }
       }
+      // Restore worker state from waiting_human back to running once DSH cancelled the timed question
+      if (anyCancelled && worker.state === "waiting_human") {
+        worker.state = "running";
+      }
     }
   }
 
-  async #spawnWorker({ sessionId, workspaceRoot, cwd, route, env, resumeExisting }) {
+  async #spawnWorker({ sessionId, workspaceRoot, cwd, route, env, resumeExisting, profile }) {
+    const effectiveProfile = profile || DEFAULT_SDK_PROFILE;
     const worker = {
       sessionId,
       workspaceRoot,
@@ -515,9 +577,12 @@ export class SessionWorkerPool {
       provider: route.provider,
       model: route.model,
       reasoningEffort: route.reasoningEffort ?? null,
+      dshProfile: effectiveProfile,
       state: "spawning",
       activeGoal: false,
       activeJobId: null,
+      queuedJobIds: new Set(),
+      turnQueue: Promise.resolve(),
       logFile: null,
       readOnly: false,
       governanceMode: "supervised",
@@ -534,7 +599,7 @@ export class SessionWorkerPool {
     const client = DshSdkClient.start({
       cwd,
       env,
-      profile: DEFAULT_SDK_PROFILE,
+      profile: effectiveProfile,
       onApprovalRequest: (params) => this.#handleApprovalRequest(worker, params),
       onUserQuestion: (params) => this.#handleUserQuestion(worker, params),
       onNotification: (method, params) => this.#handleNotification(worker, method, params)
@@ -556,16 +621,20 @@ export class SessionWorkerPool {
 
     worker.state = "idle";
     this.workers.set(sessionId, worker);
-    upsertSession(workspaceRoot, {
-      sessionId,
-      cwd,
-      provider: route.provider,
-      model: route.model,
-      reasoningEffort: route.reasoningEffort ?? null,
-      dshHome: resolveDshHome(env),
-      dshProfile: DEFAULT_SDK_PROFILE,
-      status: "idle"
-    });
+    upsertSession(
+      workspaceRoot,
+      {
+        sessionId,
+        cwd,
+        provider: route.provider,
+        model: route.model,
+        reasoningEffort: route.reasoningEffort ?? null,
+        dshHome: resolveDshHome(env),
+        dshProfile: effectiveProfile,
+        status: "idle"
+      },
+      this.baseEnv
+    );
     return worker;
   }
 
@@ -586,6 +655,7 @@ export class SessionWorkerPool {
       effort: params.effort,
       env: mergedEnv
     });
+    const dshProfile = String(params.dshProfile || mergedEnv.DSH_CODEX_PROFILE || DEFAULT_SDK_PROFILE).trim() || DEFAULT_SDK_PROFILE;
 
     let worker = this.workers.get(sessionId) || null;
     let isFollowup = false;
@@ -631,11 +701,14 @@ export class SessionWorkerPool {
           cwd: worker.cwd,
           route,
           env: mergedEnv,
-          resumeExisting: true
+          resumeExisting: true,
+          profile: dshProfile
         });
       }
     } else {
-      const shouldResume = Boolean(params.resume) || (Boolean(requestedSessionId) && listSessions(workspaceRoot).some((s) => s.sessionId === requestedSessionId));
+      const shouldResume =
+        Boolean(params.resume) ||
+        (Boolean(requestedSessionId) && listSessions(workspaceRoot, this.baseEnv).some((s) => s.sessionId === requestedSessionId));
       try {
         worker = await this.#spawnWorker({
           sessionId,
@@ -643,18 +716,19 @@ export class SessionWorkerPool {
           cwd,
           route,
           env: mergedEnv,
-          resumeExisting: shouldResume
+          resumeExisting: shouldResume,
+          profile: dshProfile
         });
       } catch (error) {
         if (shouldResume && !params.resume) {
-          // Session existed in local state index but not in DSH store; start fresh with that id.
           worker = await this.#spawnWorker({
             sessionId,
             workspaceRoot,
             cwd,
             route,
             env: mergedEnv,
-            resumeExisting: false
+            resumeExisting: false,
+            profile: dshProfile
           });
         } else {
           throw error;
@@ -672,7 +746,7 @@ export class SessionWorkerPool {
 
     const ephemeral = Boolean(params.ephemeral);
     const jobId = ephemeral ? null : generateJobId(params.kind || "task");
-    const logFile = ephemeral ? null : createJobLogFile(workspaceRoot, jobId, params.title || "DSH Task");
+    const logFile = ephemeral ? null : createJobLogFile(workspaceRoot, jobId, params.title || "DSH Task", this.baseEnv);
     const readOnly = Boolean(params.readOnly);
     const governanceMode = this.#resolveGovernanceMode(workspaceRoot, sessionId, params.governanceMode);
     const nonInteractive = Boolean(params.nonInteractive);
@@ -682,8 +756,8 @@ export class SessionWorkerPool {
         id: jobId,
         kind: params.kind || "task",
         title: params.title || "DSH Task",
-        status: "running",
-        phase: "running",
+        status: isFollowup ? "queued" : "running",
+        phase: isFollowup ? "queued" : "running",
         workspaceRoot,
         cwd: worker.cwd,
         sessionId,
@@ -695,7 +769,7 @@ export class SessionWorkerPool {
         governanceMode,
         resumable: params.resumable !== false,
         dshHome: resolveDshHome(mergedEnv),
-        dshProfile: DEFAULT_SDK_PROFILE,
+        dshProfile: worker.dshProfile,
         pid: process.pid,
         runtimePid: worker.client.identity.pid,
         logFile,
@@ -704,28 +778,24 @@ export class SessionWorkerPool {
         updatedAt: nowIso()
       };
 
-      writeJobFile(workspaceRoot, jobId, jobRecord);
-      upsertJob(workspaceRoot, jobRecord);
+      writeJobFile(workspaceRoot, jobId, jobRecord, this.baseEnv);
+      upsertJob(workspaceRoot, jobRecord, this.baseEnv);
       this.jobToSession.set(jobId, sessionId);
+      worker.queuedJobIds.add(jobId);
     }
 
     this.#clearWorkerIdleRecycle(worker);
-    worker.readOnly = readOnly;
-    worker.governanceMode = governanceMode;
-    worker.nonInteractive = nonInteractive;
-    worker.activeJobId = jobId;
-    worker.logFile = logFile;
-    if (!isFollowup) {
+
+    if (ephemeral) {
+      worker.readOnly = readOnly;
+      worker.governanceMode = governanceMode;
+      worker.nonInteractive = nonInteractive;
+      worker.activeJobId = null;
+      worker.logFile = null;
       worker.assistantChunks = [];
       worker.lastTurnReason = null;
       worker.toolCalls.clear();
-    }
-    worker.state = "running";
-    if (!ephemeral) {
-      upsertSession(workspaceRoot, { sessionId, status: "running", lastJobId: jobId });
-    }
-
-    if (ephemeral) {
+      worker.state = "running";
       try {
         await worker.client.query({ sessionId, contentBlocks });
         await worker.client.wait({ sessionId });
@@ -764,7 +834,27 @@ export class SessionWorkerPool {
       }
     }
 
+    worker.state = "running";
+    upsertSession(workspaceRoot, { sessionId, status: "running", lastJobId: jobId }, this.baseEnv);
+
+    // Serialize turns on the same worker so follow-up jobs never clobber each other's chunks or activeJobId
     const executeTurn = async () => {
+      const existingBeforeStart = readStoredJobOrNull(workspaceRoot, jobId, this.baseEnv);
+      if (existingBeforeStart && TERMINAL_STATUSES.has(existingBeforeStart.status)) {
+        worker.queuedJobIds.delete(jobId);
+        return;
+      }
+
+      worker.readOnly = readOnly;
+      worker.governanceMode = governanceMode;
+      worker.nonInteractive = nonInteractive;
+      worker.activeJobId = jobId;
+      worker.logFile = logFile;
+      worker.assistantChunks = [];
+      worker.lastTurnReason = null;
+      worker.toolCalls.clear();
+      worker.state = "running";
+
       try {
         if (isFollowup) {
           await worker.client.prompt({ sessionId, contentBlocks });
@@ -792,17 +882,22 @@ export class SessionWorkerPool {
           rendered: finalResponse
         };
 
-        const settled = applyTerminalState(workspaceRoot, jobId, {
-          status,
-          phase: status === "completed" ? "done" : "failed",
-          sessionId,
-          summary: finalResponse.slice(0, 200) || `Finished (${mapped.sdkStopReason})`,
-          stopReason: mapped.stopReason,
-          sdkStopReason: mapped.sdkStopReason,
-          exitStatus: mapped.exitStatus,
-          completedAt,
-          result: payload
-        });
+        const settled = applyTerminalState(
+          workspaceRoot,
+          jobId,
+          {
+            status,
+            phase: status === "completed" ? "done" : "failed",
+            sessionId,
+            summary: finalResponse.slice(0, 200) || `Finished (${mapped.sdkStopReason})`,
+            stopReason: mapped.stopReason,
+            sdkStopReason: mapped.sdkStopReason,
+            exitStatus: mapped.exitStatus,
+            completedAt,
+            result: payload
+          },
+          this.baseEnv
+        );
         if (settled.applied) {
           appendLogBlock(logFile, "Final output", finalResponse);
           this.onEvent(status === "completed" ? "job.completed" : "job.failed", {
@@ -818,16 +913,21 @@ export class SessionWorkerPool {
         this.#notifyJobWaiters(jobId, settled.job);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        const settled = applyTerminalState(workspaceRoot, jobId, {
-          status: "failed",
-          phase: "failed",
-          sessionId,
-          errorMessage,
-          stopReason: "error",
-          sdkStopReason: "error",
-          exitStatus: 1,
-          completedAt: nowIso()
-        });
+        const settled = applyTerminalState(
+          workspaceRoot,
+          jobId,
+          {
+            status: "failed",
+            phase: "failed",
+            sessionId,
+            errorMessage,
+            stopReason: "error",
+            sdkStopReason: "error",
+            exitStatus: 1,
+            completedAt: nowIso()
+          },
+          this.baseEnv
+        );
         if (settled.applied) {
           appendLogBlock(logFile, "Failure", errorMessage);
           this.onEvent("job.failed", {
@@ -840,17 +940,17 @@ export class SessionWorkerPool {
         }
         this.#notifyJobWaiters(jobId, settled.job);
       } finally {
-        if (this.workers.get(sessionId) === worker && worker.activeJobId === jobId) {
+        worker.queuedJobIds.delete(jobId);
+        if (this.workers.get(sessionId) === worker && worker.activeJobId === jobId && worker.queuedJobIds.size === 0) {
           worker.state = "idle";
           worker.activeJobId = null;
-          upsertSession(workspaceRoot, { sessionId, status: "idle" });
+          upsertSession(workspaceRoot, { sessionId, status: "idle" }, this.baseEnv);
           this.#scheduleWorkerIdleRecycle(worker);
         }
       }
     };
 
-    const runPromise = executeTurn();
-    runPromise.catch(() => {});
+    worker.turnQueue = worker.turnQueue.catch(() => {}).then(executeTurn);
 
     if (!params.wait) {
       return {
@@ -903,8 +1003,24 @@ export class SessionWorkerPool {
     const rationale = typeof payload.rationale === "string" && payload.rationale.trim() ? payload.rationale.trim() : null;
 
     if (item.status === "timed_out_cancelled") {
-      this.interactions.delete(interactionId);
       const answers = Array.isArray(payload.answers) ? payload.answers : [];
+      const latePrompt = formatLateAnswerPrompt(item.questions || [], { answers, rationale });
+      const worker = this.workers.get(item.sessionId);
+      const needsFollowup = Boolean(worker && worker.state === "running");
+
+      // Preserve readOnly & governanceMode from the original interaction; only delete after delivery succeeds
+      const runResult = await this.runSession({
+        cwd: item.workspaceRoot,
+        sessionId: item.sessionId,
+        prompt: latePrompt,
+        readOnly: Boolean(item.readOnly),
+        governanceMode: item.governanceMode,
+        followup: needsFollowup,
+        wait: Boolean(payload.wait),
+        timeoutMs: payload.timeoutMs
+      });
+
+      this.interactions.delete(interactionId);
       if (resolvedBy === "human") {
         recordHumanDecision(
           item.workspaceRoot,
@@ -928,15 +1044,8 @@ export class SessionWorkerPool {
           });
         }
       }
-      const latePrompt = formatLateAnswerPrompt(item.questions || [], { answers, rationale });
-      const runResult = await this.runSession({
-        cwd: item.workspaceRoot,
-        sessionId: item.sessionId,
-        prompt: latePrompt,
-        wait: Boolean(payload.wait),
-        timeoutMs: payload.timeoutMs
-      });
-      const job = readStoredJobOrNull(item.workspaceRoot, runResult.jobId);
+
+      const job = readStoredJobOrNull(item.workspaceRoot, runResult.jobId, this.baseEnv);
       return {
         ok: true,
         delivery: "continued_via_prompt",
@@ -984,23 +1093,28 @@ export class SessionWorkerPool {
       );
     }
 
-    const storedJob = readStoredJobOrNull(item.workspaceRoot, item.jobId);
+    const storedJob = readStoredJobOrNull(item.workspaceRoot, item.jobId, this.baseEnv);
     if (storedJob && !TERMINAL_STATUSES.has(storedJob.status)) {
+      const nextPending = this.#getPendingForJob(item.jobId);
       const nextJob = {
         ...storedJob,
         status: "running",
         phase: "running",
-        pendingInteractions: this.#getPendingForJob(item.jobId),
-        pendingInteractionIds: this.#getPendingForJob(item.jobId).map((p) => p.interactionId),
+        pendingInteractions: nextPending,
+        pendingInteractionIds: nextPending.map((p) => p.interactionId),
         updatedAt: nowIso()
       };
-      writeJobFile(item.workspaceRoot, item.jobId, nextJob);
-      upsertJob(item.workspaceRoot, {
-        id: item.jobId,
-        status: "running",
-        phase: "running",
-        pendingInteractionIds: nextJob.pendingInteractionIds
-      });
+      writeJobFile(item.workspaceRoot, item.jobId, nextJob, this.baseEnv);
+      upsertJob(
+        item.workspaceRoot,
+        {
+          id: item.jobId,
+          status: "running",
+          phase: "running",
+          pendingInteractionIds: nextJob.pendingInteractionIds
+        },
+        this.baseEnv
+      );
     }
 
     if (resolvedBy === "human") {
@@ -1046,13 +1160,13 @@ export class SessionWorkerPool {
       delivery: "direct",
       interactionId,
       sessionId: item.sessionId,
-      job: readStoredJobOrNull(item.workspaceRoot, item.jobId)
+      job: readStoredJobOrNull(item.workspaceRoot, item.jobId, this.baseEnv)
     };
   }
 
   async cancelJob(cwd, jobId) {
     const workspaceRoot = resolveWorkspaceRoot(cwd || process.cwd());
-    const stored = readStoredJob(workspaceRoot, jobId);
+    const stored = readStoredJob(workspaceRoot, jobId, this.baseEnv);
     if (!stored) {
       throw makeError(`No job found for "${jobId}".`, 404);
     }
@@ -1062,18 +1176,48 @@ export class SessionWorkerPool {
 
     const sessionId = stored.sessionId || this.jobToSession.get(jobId) || null;
     const cancelledAt = nowIso();
-    const settled = applyTerminalState(workspaceRoot, jobId, {
-      status: "cancelled",
-      phase: "cancelled",
-      sessionId,
-      summary: "Cancelled by user",
-      stopReason: "cancelled",
-      sdkStopReason: "cancelled",
-      exitStatus: 1,
-      completedAt: cancelledAt
-    });
+    const settled = applyTerminalState(
+      workspaceRoot,
+      jobId,
+      {
+        status: "cancelled",
+        phase: "cancelled",
+        sessionId,
+        summary: "Cancelled by user",
+        stopReason: "cancelled",
+        sdkStopReason: "cancelled",
+        exitStatus: 1,
+        completedAt: cancelledAt
+      },
+      this.baseEnv
+    );
 
-    // Cancel pending interactions belonging only to this session/job
+    // Also mark any queued follow-up jobs on the same terminated session as cancelled instead of failed
+    const worker = sessionId ? this.workers.get(sessionId) : null;
+    if (worker) {
+      for (const queuedId of worker.queuedJobIds) {
+        if (queuedId !== jobId) {
+          const qSettled = applyTerminalState(
+            workspaceRoot,
+            queuedId,
+            {
+              status: "cancelled",
+              phase: "cancelled",
+              sessionId,
+              summary: "Cancelled with session",
+              stopReason: "cancelled",
+              sdkStopReason: "cancelled",
+              exitStatus: 1,
+              completedAt: cancelledAt
+            },
+            this.baseEnv
+          );
+          this.#notifyJobWaiters(queuedId, qSettled.job);
+        }
+      }
+      worker.queuedJobIds.clear();
+    }
+
     for (const [id, item] of this.interactions.entries()) {
       if (item.jobId === jobId || (sessionId && item.sessionId === sessionId)) {
         item.status = "cancelled";
@@ -1088,15 +1232,14 @@ export class SessionWorkerPool {
       }
     }
 
-    // Terminate only the isolated worker for this root session
     let termination = { exited: true, method: "no-worker" };
     if (sessionId && this.workers.has(sessionId)) {
-      const worker = this.workers.get(sessionId);
-      this.#clearWorkerIdleRecycle(worker);
+      const targetWorker = this.workers.get(sessionId);
+      this.#clearWorkerIdleRecycle(targetWorker);
       this.workers.delete(sessionId);
-      worker.state = "terminated";
-      termination = await worker.client.terminate();
-      upsertSession(workspaceRoot, { sessionId, status: "cancelled" });
+      targetWorker.state = "terminated";
+      termination = await targetWorker.client.terminate();
+      upsertSession(workspaceRoot, { sessionId, status: "cancelled" }, this.baseEnv);
     }
 
     this.#notifyJobWaiters(jobId, settled.job);
@@ -1114,7 +1257,7 @@ export class SessionWorkerPool {
     const worker = this.workers.get(sessionId) || null;
 
     if (action === "get") {
-      const persisted = listSessions(workspaceRoot).find((s) => s.sessionId === sessionId) || null;
+      const persisted = listSessions(workspaceRoot, this.baseEnv).find((s) => s.sessionId === sessionId) || null;
       return {
         sessionId,
         active: Boolean(worker),
@@ -1146,7 +1289,7 @@ export class SessionWorkerPool {
       }
       const res = await worker.client.setWorkingDirectory(sessionId, payload.targetPath);
       worker.cwd = res.cwd;
-      upsertSession(workspaceRoot, { sessionId, cwd: res.cwd });
+      upsertSession(workspaceRoot, { sessionId, cwd: res.cwd }, this.baseEnv);
       return { sessionId, cwd: res.cwd };
     }
 
@@ -1167,7 +1310,7 @@ export class SessionWorkerPool {
     }
 
     if (action === "cancel") {
-      const jobs = listJobs(workspaceRoot).filter((j) => j.sessionId === sessionId && isActiveJobStatus(j.status));
+      const jobs = listJobs(workspaceRoot, this.baseEnv).filter((j) => j.sessionId === sessionId && isActiveJobStatus(j.status));
       if (jobs.length > 0) {
         return this.cancelJob(workspaceRoot, jobs[0].id);
       }
@@ -1176,7 +1319,7 @@ export class SessionWorkerPool {
         this.workers.delete(sessionId);
         worker.state = "terminated";
         const termination = await worker.client.terminate();
-        upsertSession(workspaceRoot, { sessionId, status: "cancelled" });
+        upsertSession(workspaceRoot, { sessionId, status: "cancelled" }, this.baseEnv);
         return { sessionId, status: "cancelled", termination };
       }
       return { sessionId, status: "idle" };
@@ -1186,11 +1329,11 @@ export class SessionWorkerPool {
   }
 
   getJobsSnapshot(cwd, options = {}) {
-    return buildStatusSnapshot(cwd || process.cwd(), options);
+    return buildStatusSnapshot(cwd || process.cwd(), { ...options, env: this.baseEnv });
   }
 
   getSingleJob(cwd, jobId) {
-    return buildSingleJobSnapshot(cwd || process.cwd(), jobId);
+    return buildSingleJobSnapshot(cwd || process.cwd(), jobId, { env: this.baseEnv });
   }
 
   async shutdownAll() {

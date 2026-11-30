@@ -270,4 +270,56 @@ describe("dsh-mcp-server stdio MCP control plane", () => {
       mcp.close();
     }
   });
+
+  it("M3: parses Content-Length with Content-Type/leading blank lines and drains in-flight requests on stdin EOF", async () => {
+    const dataRoot = makeTempDir("dsh-mcp-m3-data-");
+    const ws = makeTempDir("dsh-mcp-m3-ws-");
+    tempDirs.push(dataRoot, ws);
+    activeDataRoots.push(dataRoot);
+
+    const child = spawn(process.execPath, [mcpServerEntry], {
+      env: {
+        ...process.env,
+        DSH_COMPANION_DATA: dataRoot,
+        DSH_CODEX_DSH_BIN: fakeSdkBin,
+        FAKE_SDK_SESSION_STORE: path.join(ws, ".sessions.json")
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true
+    });
+
+    const stdoutChunks = [];
+    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+
+    const sendCL = (obj) => {
+      const body = JSON.stringify(obj);
+      const len = Buffer.byteLength(body, "utf8");
+      return `\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${len}\r\n\r\n${body}`;
+    };
+
+    child.stdin.write(
+      sendCL({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "cl-test", version: "1" } }
+      })
+    );
+    child.stdin.write(
+      sendCL({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "dsh_habits", arguments: { cwd: ws, action: "get" } }
+      })
+    );
+    child.stdin.end();
+
+    const code = await new Promise((resolve) => child.once("exit", resolve));
+    assert.equal(code, 0);
+    const out = Buffer.concat(stdoutChunks).toString("utf8");
+    assert.match(out, /"id":1/);
+    assert.match(out, /"id":2/);
+    assert.match(out, /Content-Length:/i);
+  });
 });
