@@ -125,17 +125,20 @@ export class McpStdioServer {
 
   #drainBuffer() {
     for (;;) {
-      // Skip leading CR/LF blank lines between frames
-      while (this.buffer.length > 0 && (this.buffer[0] === 0x0d || this.buffer[0] === 0x0a)) {
+      // Skip leading CR/LF blank lines and horizontal whitespace before frame start
+      while (
+        this.buffer.length > 0 &&
+        (this.buffer[0] === 0x0d || this.buffer[0] === 0x0a || this.buffer[0] === 0x20 || this.buffer[0] === 0x09)
+      ) {
         this.buffer = this.buffer.subarray(1);
       }
       if (this.buffer.length === 0) {
         return;
       }
 
-      // Detect HTTP-style header framing (Content-Length / Content-Type in any order)
-      const firstByte = this.buffer[0];
-      if (firstByte !== 0x7b && firstByte !== 0x5b) {
+      // Detect HTTP-style header framing explicitly (Content-Length / Content-Type in any order)
+      const headPreview = this.buffer.subarray(0, Math.min(32, this.buffer.length)).toString("utf8");
+      if (/^(?:Content-Length|Content-Type)\s*:/i.test(headPreview)) {
         const sepIdx = this.buffer.indexOf("\r\n\r\n");
         const altSepIdx = sepIdx < 0 ? this.buffer.indexOf("\n\n") : -1;
         const headerEnd = sepIdx >= 0 ? sepIdx : altSepIdx;

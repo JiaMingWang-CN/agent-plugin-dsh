@@ -322,4 +322,28 @@ describe("dsh-mcp-server stdio MCP control plane", () => {
     assert.match(out, /"id":2/);
     assert.match(out, /Content-Length:/i);
   });
+
+  it("M3 regression: handles line-delimited JSON frames with leading spaces or tabs without hanging", async () => {
+    const dataRoot = makeTempDir("dsh-mcp-m3-ws-data-");
+    const ws = makeTempDir("dsh-mcp-m3-ws-dir-");
+    tempDirs.push(dataRoot, ws);
+    activeDataRoots.push(dataRoot);
+
+    const child = spawn(process.execPath, [mcpServerEntry], {
+      env: { ...process.env, DSH_COMPANION_DATA: dataRoot, DSH_CODEX_DSH_BIN: fakeSdkBin },
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true
+    });
+
+    const stdoutChunks = [];
+    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+
+    child.stdin.write('  \t{"jsonrpc":"2.0","id":99,"method":"ping","params":{}}\n');
+    child.stdin.end();
+
+    const code = await new Promise((resolve) => child.once("exit", resolve));
+    assert.equal(code, 0);
+    const out = Buffer.concat(stdoutChunks).toString("utf8");
+    assert.match(out, /"id":99/);
+  });
 });
