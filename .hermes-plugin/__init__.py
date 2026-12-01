@@ -19,7 +19,7 @@ def register(ctx: Any) -> None:
         for skill_dir in sorted(SKILLS_DIR.iterdir()):
             skill_md = skill_dir / "SKILL.md"
             if skill_md.exists():
-                ctx.register_skill(str(skill_md))
+                ctx.register_skill(skill_dir.name, skill_md)
 
     bridge = DaemonEventBridge(ctx)
 
@@ -39,18 +39,24 @@ def register(ctx: Any) -> None:
             description="Control DSH SDK jobs, governance mode, pending approvals, and habits.",
         )
 
-    def handle_cli_dsh(argv: list[str] | None = None) -> int:
-        sub = argv or ["setup", "--hermes"]
-        if sub and sub[0] == "setup" and "--hermes" not in sub:
-            sub = ["setup", "--hermes", *sub[1:]]
-        proc = subprocess.run(["node", str(COMPANION_SCRIPT), *sub], check=False)
+    def _setup_dsh_cli(subparser: Any) -> None:
+        subparser.add_argument(
+            "args", nargs="*", help="Arguments passed to the DSH companion CLI (default: setup --hermes)")
+
+    def _dsh_cli_command(args: Any) -> int:
+        argv = list(getattr(args, "args", None) or ["setup", "--hermes"])
+        if argv and argv[0] == "setup" and "--hermes" not in argv:
+            argv = ["setup", "--hermes", *argv[1:]]
+        proc = subprocess.run(["node", str(COMPANION_SCRIPT), *argv], check=False)
         return int(proc.returncode)
 
     if hasattr(ctx, "register_cli_command"):
         ctx.register_cli_command(
             "dsh",
-            handle_cli_dsh,
-            description="Run DSH companion CLI (`hermes dsh setup`).",
+            "Run the DSH companion CLI (`hermes dsh setup`)",
+            setup_fn=_setup_dsh_cli,
+            handler_fn=_dsh_cli_command,
+            description="Configure and inspect DSH MCP & daemon integration.",
         )
 
     bridge.start()

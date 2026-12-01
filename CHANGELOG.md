@@ -23,6 +23,10 @@
 
 ## Unreleased
 
+- Fixed the Hermes plugin entry point: `register_skill()` now receives the skill name and
+  SKILL.md path, and `hermes dsh` is registered with the `setup_fn`/`handler_fn` argparse
+  contract, so the plugin loads cleanly and `/dsh`, `hermes dsh`, and the four `dsh:*` skills
+  all register.
 - DSH invocation is now explicit and cheaper by default. The Stop review gate locally skips final
   responses that do not report a repository change, so questions, read-only findings, and status
   turns no longer open a DSH session. The delegate and review skills and Claude rescue subagent now
